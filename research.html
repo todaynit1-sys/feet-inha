@@ -8,17 +8,17 @@
 <meta property="og:type" content="website">
 <meta property="og:title" content="연구 | FEET Lab, 인하대학교">
 <meta property="og:description" content="공기 속 입자를 추적하는 Atmosphere, 거기서 이어지는 Material — FEET 연구실의 연구 주제와 과제.">
-<meta property="og:image" content="https://feet-inha.vercel.app/images/og.png">
+<meta property="og:image" content="https://feet-inha.vercel.app/images/og.png?v=17">
 <meta property="og:url" content="https://feet-inha.vercel.app/research.html">
 <link rel="icon" type="image/png" href="images/favicon.png">
-<meta name="theme-color" content="#0A1826">
+<meta name="theme-color" content="#E4DDD3">
 <meta name="format-detection" content="telephone=no">
 <link rel="canonical" href="https://feet-inha.vercel.app/research.html">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="assets/style.css?v=15">
+<link rel="stylesheet" href="assets/style.css?v=17">
 </head>
-<body>
+<body class="light-hero">
 
 <a class="skip" href="#main">본문으로 건너뛰기</a>
 <div id="bar" aria-hidden="true"></div>
@@ -51,22 +51,22 @@
     </div>
   </section>
 
-  <!-- 연구 흐름도 (assets/flow-motion.js) — JS 가 꺼져 있으면 아래 순서 목록만 보인다 -->
+  <!-- 연구 흐름도 (assets/motion.js) — JS 가 꺼져 있으면 아래 순서 목록만 보인다 -->
   <section id="flow" class="flow" aria-labelledby="flow-h">
     <div class="wrap">
       <div class="sec-head">
         <h2 id="flow-h" class="h-lg">연구 과정</h2>
         <p>현장 측정부터 분석, 배출원 추적, 결과 활용까지의 과정입니다.</p>
       </div>
-      <div class="fstage" data-flow>
-        <ol class="fs-fallback">
-          <li><b>01 현장</b> 산업단지와 도시의 대기오염 현장에서 연구를 시작합니다.</li>
-          <li><b>02 측정</b> 측정 차량, 드론, 고정 측정 장비로 대기 중 입자와 가스를 측정하고 시료를 채취합니다.</li>
-          <li><b>03 분석</b> 채취한 시료의 성분과 물리·화학적 특성을 분석합니다.</li>
-          <li><b>04 추적</b> 측정 자료와 기상 자료를 함께 분석해 고농도 지역을 찾고 배출원을 추적합니다.</li>
-          <li><b>05 활용</b> 연구 결과를 논문으로 발표하고, 관리기관이 활용할 측정 플랫폼 기술로 개발합니다.</li>
+      <section class="mstage" data-motion="flow" aria-label="연구 과정 모션">
+        <ol class="ms-fallback">
+          <li><b>현장</b> 산업단지와 도시의 대기오염 현장에서 연구를 시작합니다.</li>
+          <li><b>측정</b> 측정 차량, 드론, 고정 측정 장비로 대기 중 입자와 가스를 측정하고 시료를 채취합니다.</li>
+          <li><b>분석</b> 채취한 시료의 성분과 물리·화학적 특성을 분석합니다.</li>
+          <li><b>추적</b> 측정 자료와 기상 자료를 함께 분석해 고농도 지역을 찾고 배출원을 추적합니다.</li>
+          <li><b>활용</b> 연구 결과를 논문으로 발표하고, 관리기관이 활용할 측정 플랫폼 기술로 개발합니다.</li>
         </ol>
-      </div>
+      </section>
       <div class="btns fs-links">
         <a class="btn btn-g" href="publications.html#paper-voc">논문 모션 보기</a>
         <a class="btn btn-g" href="platform.html">대표 과제 보기</a>
@@ -80,7 +80,7 @@
       <div class="field-top">
         <div class="rv"><h2 id="atm-h" class="h-lg">대기 연구</h2>
         <p class="field-lead">블랙카본과 미세플라스틱 등 대기 중 미세입자를 연구합니다. 입자의 배출원과 이동 특성을 밝히고, 이를 위한 측정 기술과 분석 시스템을 개발합니다.</p></div>
-        <div class="fig3d rv" data-fig="air"></div>
+        <div class="fig3d rv"><img src="assets/video/fig-v4.webp?v=17" alt="공장 굴뚝의 배출가스를 측정하는 드론 모형" width="1080" height="660" loading="lazy" decoding="async"></div>
       </div>
       <div class="topic-grid" role="region" aria-label="대기 연구 주제">
         <article class="topic rv">
@@ -118,7 +118,7 @@
       <div class="field-top">
         <div class="rv"><h2 id="mat-h" class="h-lg">소재 연구</h2>
         <p class="field-lead">입자를 직접 합성하고 조성과 구조를 조절해 새로운 소재를 만듭니다. 합성부터 성능 검증까지 실험실에서 수행합니다.</p></div>
-        <div class="fig3d rv" data-fig="lattice"></div>
+        <div class="fig3d rv"><img src="assets/video/fig-w4.webp?v=17" alt="원자가 육각형으로 배열된 2차원 소재 모형" width="1080" height="660" loading="lazy" decoding="async"></div>
       </div>
       <div class="topic-grid" role="region" aria-label="소재 연구 주제">
         <article class="topic rv">
@@ -229,11 +229,9 @@
   <a href="people.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8.5" r="3.3"/><path d="M3.2 20a5.8 5.8 0 0 1 11.6 0"/><path d="M15.5 5.4a3.2 3.2 0 0 1 0 6.2M17.2 14.6A5.8 5.8 0 0 1 20.8 20"/></svg><span>구성원</span></a>
 </nav>
 
-<script src="assets/site.js?v=15" defer></script>
-<script src="assets/motion-audio.js?v=15" defer></script>
-<script src="assets/scene-kit.js?v=15" defer></script>
-<script src="assets/figures.js?v=15" defer></script>
-<script src="assets/motion.js?v=15" defer></script>
-<script src="assets/flow-motion.js?v=15" defer></script>
+<script src="assets/site.js?v=17" defer></script>
+<script src="assets/motion-audio.js?v=17" defer></script>
+<script src="assets/tracks.js?v=17" defer></script>
+<script src="assets/motion.js?v=17" defer></script>
 </body>
 </html>

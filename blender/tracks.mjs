@@ -1,0 +1,2 @@
+import fs from 'node:fs';const o={};for(const f of fs.readdirSync('fr2').filter(f=>f.endsWith('.json'))){const j=JSON.parse(fs.readFileSync('fr2/'+f)),k=f.slice(0,2);if(!Object.keys(j).length)continue;o[k]={ar:k[0]=='p'?1.7778:1.3333};for(const n in j)o[k][n]=j[n].filter((_,i)=>i%3==0).map(p=>p.map(v=>+v.toFixed(3)))}
+fs.writeFileSync('C:/신현준/홈페이지/feet-inha/assets/tracks.js','/* 이름표가 따라갈 화면 좌표(1초에 8개). blender/scenes.py 가 내보낸 값 */\nwindow.FEETTracks = '+JSON.stringify(o)+';\n');console.log(Object.keys(o).join(' '))
