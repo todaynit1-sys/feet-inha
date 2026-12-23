@@ -1,621 +1,513 @@
-/* FEET Lab — 연구 흐름도 무대 v1 (research.html #flow)
-   노드 그래프 + 카메라 투어 + 단계 표시줄. 순수 SVG + JS, 외부 라이브러리 없음.
-   assets/motion-audio.js(FEETAudio, 테마 'flow') → assets/motion.js(FEETMotionKit) 다음에 불러온다.
-   - 흐름도는 무대보다 넓은 '세계' 좌표(약 3100×1200)에 그리고, 최상위 <g> 의 transform 으로
-     카메라(세계 좌표 중심 x·y, 배율 s)를 움직인다. viewBox 는 무대의 실제 CSS 픽셀 크기와 같게 맞추므로
-     배율 s 가 곧 화면 배율이다(세계 글자 30 × s = 화면 px).
-   - 카드 테두리·연결선은 vector-effect: non-scaling-stroke 로 확대해도 굵어지지 않는다.
-   - 확대 배율은 무대 크기(데스크톱 16:9 / 모바일 4:5)마다 다시 계산한다. 제목 15px·칩 12px 이상이
-     안 되면 묶음 대신 노드 하나씩 비춘다.
+/* FEET Lab — 연구 흐름도 무대 v2 (research.html #flow)
+   하나로 이어진 입체 세계 위의 다섯 받침(현장·측정·분석·추적·활용)을 카메라가 따라간다. 순수 SVG + JS.
+   motion-audio.js(FEETAudio, 테마 'flow') → scene-kit.js(FEETScene) → motion.js(FEETMotionKit) 다음에 불러온다.
+   - 받침마다 자기 좌표(가운데 0,0 / 한 변 5칸 / 1칸 = 100)로 한 번만 그리고, 가로·세로 화면에 따라
+     받침의 자리(LAY)만 바꾼다. 가로는 위아래로 엇갈린 배치, 세로는 아래로 내려가는 계단 배치.
+   - viewBox 는 무대의 실제 픽셀 크기와 같다. 카메라 배율 s 가 곧 화면 배율이다.
+   - 이름표는 카메라 밖(화면 좌표)에 두어 배율과 상관없이 글자 크기가 일정하다.
    마크업: <div class="fstage" data-flow><ol class="fs-fallback">…</ol></div>
    디버그: ?flow=12.5 → 그 시각에서 멈춘 화면. window.__flow.seek(초), __flow.focus(단계번호 1–5), __flow.overview() */
 (function () {
   'use strict';
 
-  var K = window.FEETMotionKit;
+  var K = window.FEETMotionKit, G = window.FEETScene;
   var ROOT = document.querySelector('[data-flow]');
-  if (!K || !ROOT) return;
+  if (!K || !G || !ROOT) return;
 
-  var el = K.el, clamp = K.clamp, seg = K.seg, eo = K.eo, eio = K.eio, back = K.back,
-    rnd = K.rnd, f2 = K.f2, lerp = K.lerp, mod = K.mod, A = K.A, O = K.O, T = K.T, vis = K.vis;
-  var reduced = K.reduced;
-  var BODY = K.BODY;
-  var AUD = window.FEETAudio || null;
+  var el = K.el, clamp = K.clamp, seg = K.seg, eo = K.eo, rnd = K.rnd, f2 = K.f2, lerp = K.lerp, mod = K.mod, vis = K.vis;
+  var P = G.P, box = G.box, tile = G.tile, poly = G.poly, cyl = G.cyl, mix = G.mix;
+  var reduced = K.reduced, AUD = window.FEETAudio || null;
+  var V = G.view(0, 0, 100);
 
-  var C = {
-    card: '#141E2E', line: '#2A3B52', green: '#6BA03A', lime: '#A8D65C', sky: '#7DB8F0',
-    text: '#E6EEF7', sub: '#8FA3B8', orange: '#F2A33A', dim: '#3B4D64', idle: '#5C6F86',
-    cell: '#18243A', deep: '#0F1826'
-  };
-
-  /* ---------- 색 섞기 ---------- */
-  var HC = {};
-  function rgb(c) {
-    if (!HC[c]) HC[c] = [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)];
-    return HC[c];
-  }
-  function mix(a, b, p) {
-    p = clamp(p, 0, 1);
-    if (p <= 0) return a;
-    if (p >= 1) return b;
-    var x = rgb(a), y = rgb(b);
-    return 'rgb(' + Math.round(x[0] + (y[0] - x[0]) * p) + ',' + Math.round(x[1] + (y[1] - x[1]) * p) + ',' + Math.round(x[2] + (y[2] - x[2]) * p) + ')';
-  }
-  function tx(parent, x, y, s, size, fill, o) {
-    o = o || {};
-    var n = el('text', {
-      x: x, y: y, 'font-size': size, fill: fill, 'font-family': BODY,
-      'font-weight': o.w || 700, 'text-anchor': o.anchor || 'start', 'letter-spacing': o.ls || '-0.4'
-    }, parent);
-    n.textContent = s;
-    return n;
-  }
   /* 같은 값이면 DOM 을 건드리지 않는다 */
   function S(n, k, v) {
+    if (typeof v === 'number') v = f2(v);
     var key = '_' + k;
     if (n[key] === v) return;
     n[key] = v;
     n.setAttribute(k, v);
   }
-  function NS(n) { n.setAttribute('vector-effect', 'non-scaling-stroke'); return n; }
-
-  /* ---------- 칩(둥근 알약) 줄: 글꼴이 들어온 뒤 실제 글자 폭으로 다시 맞춘다 ---------- */
-  var ROWS = [];
-  function chipRow(parent, x, y, labels, size, gap) {
-    var row = { x: x, y: y, size: size, gap: gap, items: [] }, h = Math.round(size * 1.8);
-    for (var i = 0; i < labels.length; i++) {
-      var g = el('g', {}, parent);
-      var r = el('rect', { y: y, height: h, rx: h / 2, fill: 'none', 'stroke-width': 1.6 }, g);
-      var t = tx(g, 0, f2(y + h / 2 + size * 0.36), labels[i], size, C.idle, { w: 600, ls: '-0.2' });
-      row.items.push({ g: g, r: r, t: t, label: labels[i], w: size * 1.5 + labels[i].length * size * 0.9, h: h, cx: 0, cy: y + h / 2 });
-    }
-    row.layout = function () {
-      var cx = row.x;
-      for (var k = 0; k < row.items.length; k++) {
-        var it = row.items[k];
-        try { var tw = it.t.getComputedTextLength(); if (tw > 0) it.w = tw + size * 1.5; } catch (e) { /* 그대로 */ }
-        A(it.r, 'x', cx); A(it.r, 'width', it.w);
-        A(it.t, 'x', cx + size * 0.75);
-        it.cx = cx + it.w / 2;
-        cx += it.w + row.gap;
-      }
-    };
-    row.layout();
-    ROWS.push(row);
-    return row.items;
-  }
-  /* p: 0 → 1 (켜짐), pop: 켜지는 순간 살짝 커졌다 돌아옴 */
-  function setChip(it, p, R) {
-    var q = p * R;
-    S(it.r, 'fill', q > 0.001 ? 'rgba(168,214,92,' + f2(0.15 * q) + ')' : 'none');
-    S(it.r, 'stroke', mix(C.dim, C.lime, q));
-    S(it.t, 'fill', mix(C.idle, C.text, q));
-    var sc = 1 + 0.1 * Math.sin(Math.PI * clamp(p, 0, 1)) * R;
-    S(it.g, 'transform', sc === 1 ? '' : 'translate(' + f2(it.cx) + ' ' + f2(it.cy) + ') scale(' + f2(sc) + ') translate(' + f2(-it.cx) + ' ' + f2(-it.cy) + ')');
-  }
-
-  /* 무대 아래 '링크처럼 보이는' 글자 + 밑줄 + 화살표 */
-  var LINKS = [];
-  function linkText(parent, x, y, label, size) {
-    var g = el('g', {}, parent);
-    var t = tx(g, x, y, label, size, C.idle, { w: 700, ls: '-0.2' });
-    var u = el('line', { x1: x, y1: y + 8, x2: x + label.length * size * 0.9, y2: y + 8, 'stroke-width': 1.6 }, g);
-    var ar = el('path', { d: 'M0 0H16M9 -7L16 0L9 7', fill: 'none', 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, g);
-    var L = { g: g, t: t, u: u, ar: ar, x: x, y: y, size: size };
-    L.layout = function () {
-      var w = label.length * size * 0.9;
-      try { var tw = t.getComputedTextLength(); if (tw > 0) w = tw; } catch (e) { /* 그대로 */ }
-      A(u, 'x2', x + w);
-      T(ar, 'translate(' + f2(x + w + 12) + ' ' + f2(y - size * 0.34) + ')');
-    };
-    L.layout();
-    LINKS.push(L);
-    return L;
-  }
-  function setLink(L, p, R) {
-    var q = p * R, c = mix(C.idle, C.sky, q);
-    S(L.t, 'fill', c); S(L.u, 'stroke', c); S(L.ar, 'stroke', c);
-    O(L.u, 0.35 + 0.65 * q);
+  function O(n, v) { S(n, 'opacity', clamp(v, 0, 1)); }
+  function T(n, x, y, s) { S(n, 'transform', 'translate(' + f2(x) + ' ' + f2(y) + ')' + (s == null ? '' : ' scale(' + f2(s) + ')')); }
+  function eio(p) { return p * p * p * (p * (p * 6 - 15) + 10); }   /* 시작과 끝이 모두 부드럽다 */
+  function txt(parent, s, size, fill, w, anchor) {
+    var n = el('text', { 'font-size': size, fill: fill, 'font-family': G.FONT, 'font-weight': w, 'text-anchor': anchor || 'start', 'letter-spacing': '-0.02em' }, parent);
+    n.textContent = s;
+    return n;
   }
 
   /* =========================================================
-     노드 내용. 각 함수는 카드 안 좌표(왼쪽 위 0,0)로 그리고,
-     upd(u, R) 를 돌려준다. u = 노드 시각(초, 음수면 아직 안 켜짐), R = 되돌림(1 → 0)
+     작은 도형
+     ========================================================= */
+  var WHITE = { top: '#EEF3F7', left: '#BCCAD7', right: '#8FA3B6' };
+  var STEEL = { top: '#8EA4B8', left: '#5E788F', right: '#435B71' };
+  var DESK = { top: '#4A6A87', left: '#2F4C66', right: '#223A50' };
+  var DARK = { top: P.topD, left: P.leftD, right: P.rightD };
+
+  function shadow(g, x, y, rx, o) {
+    var p = V.p(x, y, 0);
+    return el('ellipse', { cx: f2(p[0]), cy: f2(p[1]), rx: rx, ry: f2(rx * 0.56), fill: '#06101A', opacity: o || 0.34 }, g);
+  }
+  function tree(g, D, x, y, k) {
+    var p = V.p(x, y, 0);
+    shadow(g, x + 0.06, y + 0.02, 17 * k, 0.4);
+    el('rect', { x: f2(p[0] - 2 * k), y: f2(p[1] - 14 * k), width: f2(4 * k), height: f2(14 * k), fill: '#2A3A3A' }, g);
+    el('ellipse', { cx: f2(p[0]), cy: f2(p[1] - 28 * k), rx: f2(15 * k), ry: f2(19 * k), fill: D.sTree }, g);
+  }
+  /* 서 있는 사람 */
+  function person(g, D, x, y, k, fill) {
+    var p = V.p(x, y, 0), w = 11 * k, h = 42 * k;
+    shadow(g, x + 0.05, y, 16 * k, 0.4);
+    el('path', { d: 'M' + f2(p[0] - w * 0.72) + ' ' + f2(p[1]) + 'L' + f2(p[0] - w) + ' ' + f2(p[1] - h + w) + 'Q' + f2(p[0] - w) + ' ' + f2(p[1] - h) + ' ' + f2(p[0]) + ' ' + f2(p[1] - h) + 'Q' + f2(p[0] + w) + ' ' + f2(p[1] - h) + ' ' + f2(p[0] + w) + ' ' + f2(p[1] - h + w) + 'L' + f2(p[0] + w * 0.72) + ' ' + f2(p[1]) + 'Q' + f2(p[0]) + ' ' + f2(p[1] + w * 0.5) + ' ' + f2(p[0] - w * 0.72) + ' ' + f2(p[1]) + 'Z', fill: fill || D.body }, g);
+    el('circle', { cx: f2(p[0]), cy: f2(p[1] - h - 8 * k), r: f2(8.5 * k), fill: D.sSkin }, g);
+  }
+  /* 창문이 있는 건물 */
+  function tower(g, x, y, w, d, h, seed, c) {
+    box(g, V, x, y, 0, w, d, h, c);
+    tile(g, V, x + 0.08, y + 0.08, w - 0.16, d - 0.16, { fill: '#1B3146', opacity: 0.55 }, h);
+    var n = Math.floor((h - 0.2) / 0.27);
+    for (var i = 0; i < n; i++) {
+      var z = 0.18 + i * 0.27;
+      (function (row) {
+        G.windows(g, V, x, y, z, w, d, 'L', 4, 0.13, function (q) { return rnd(seed * 31 + row * 7 + q) > 0.5; }, P.lit);
+        G.windows(g, V, x, y, z, w, d, 'R', 4, 0.13, function (q) { return rnd(seed * 17 + row * 5 + q + 90) > 0.58; }, '#CFA765');
+      })(i);
+    }
+  }
+  /* 벽면(y 가 일정한 면)에 그리는 사각형: x0–x1, z0–z1 */
+  function wallY(g, y, x0, x1, z0, z1, attrs) { return poly(g, V, [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]], attrs); }
+  function wallX(g, x, y0, y1, z0, z1, attrs) { return poly(g, V, [[x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1]], attrs); }
+  /* 받침: 두께 있는 판. 윗면 가장자리를 밝게 깎아 빛을 받게 한다 */
+  function plate(g, D, top) {
+    var c = V.p(0, 0, -0.42);
+    el('ellipse', { cx: c[0], cy: c[1] + 26, rx: 560, ry: 325, fill: D.under }, g);
+    box(g, V, -2.5, -2.5, -0.42, 5, 5, 0.42, { top: '#4A6B88', left: D.plateL, right: D.plateR });
+    tile(g, V, -2.46, -2.46, 4.92, 4.92, { fill: top });
+  }
+  function street(g, x, y, w, d) { tile(g, V, x, y, w, d, { fill: '#122638' }); }
+  function dashes(g, x, y, len, along) {
+    for (var a = 0.12; a < len - 0.1; a += 0.42) {
+      if (along === 'x') tile(g, V, x + a, y - 0.018, 0.2, 0.036, { fill: '#7F96AB', opacity: 0.7 });
+      else tile(g, V, x - 0.018, y + a, 0.036, 0.2, { fill: '#7F96AB', opacity: 0.7 });
+    }
+  }
+
+  /* =========================================================
+     받침별 장면. 각 함수는 upd(c) 를 돌려준다.
+     c.g(a, b): 이 단계가 시작되고 a–b 초 사이에 0 → 1 (전체 보기에서는 항상 1)
+     c.u: 단계 시각(초), c.m: 계속 흐르는 시계(초), c.act: 초점 정도 0–1
      ========================================================= */
 
-  /* 01 현장 */
-  function bSite(g) {
-    var k;
-    var art = el('g', { fill: 'none', 'stroke-width': 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, g);
-    var ground = el('line', { x1: 28, y1: 276, x2: 412, y2: 276 }, art);
-    var roof = el('path', { d: 'M40 276V206L76 180V206L112 180V206L148 180V206L184 180V206L206 206V276' }, art);
-    var chim = el('path', { d: 'M230 276V130H262V276M226 130H266' }, art);
-    var band = el('rect', { x: 232, y: 152, width: 28, height: 8, rx: 2, stroke: 'none' }, g);
-    var B = [[288, 172, 36], [334, 126, 42], [386, 192, 26]], blds = [], wins = [];
-    for (k = 0; k < B.length; k++) {
-      blds.push(el('rect', { x: B[k][0], y: B[k][1], width: B[k][2], height: 276 - B[k][1], rx: 3 }, art));
-      for (var r = 0; r < 4; r++) for (var c2 = 0; c2 < 2; c2++) {
-        var wy = B[k][1] + 14 + r * 22;
-        if (wy > 262) continue;
-        wins.push({ n: el('rect', { x: B[k][0] + 8 + c2 * (B[k][2] - 22), y: wy, width: 6, height: 8, rx: 1.5 }, g), d: rnd(k * 17 + r * 5 + c2) });
-      }
-    }
-    var smoke = [], smG = el('g', {}, g);
-    for (k = 0; k < 7; k++) smoke.push(el('circle', { r: 8 }, smG));
-    var parts = [], pG = el('g', {}, g);
-    for (k = 0; k < 16; k++) parts.push({ n: el('circle', { r: 2 + rnd(k + 4) * 2.4 }, pG), x: 30 + rnd(k + 1) * 380, y: 92 + rnd(k + 9) * 160, ph: rnd(k + 13) * 6.28, sp: 6 + rnd(k + 21) * 10 });
-
-    var items = ['산업단지', '사업장 굴뚝', '도시 대기'], rows = [];
-    for (k = 0; k < items.length; k++) {
-      var y0 = 312 + k * 50;
-      var rg = el('g', {}, g);
-      rows.push({
-        bg: el('rect', { x: 28, y: y0, width: 384, height: 40, rx: 12, 'stroke-width': 1.2 }, rg),
-        dot: el('circle', { cx: 50, cy: y0 + 20, r: 5 }, rg),
-        t: tx(rg, 68, y0 + 28.5, '', 24, C.text, { w: 600 }),
-        s: items[k], at: 0.9 + k * 0.6, shown: -1
-      });
-    }
-    return function (u, R) {
-      var a, i, lit = seg(u, 0, 0.5) * R;
-      S(ground, 'stroke', mix(C.dim, C.sub, lit));
-      S(roof, 'stroke', mix(C.dim, C.sky, seg(u, 0, 0.5) * R));
-      S(chim, 'stroke', mix(C.dim, C.text, seg(u, 0.15, 0.65) * R));
-      S(band, 'fill', mix(C.dim, C.lime, seg(u, 0.15, 0.65) * R));
-      for (i = 0; i < blds.length; i++) S(blds[i], 'stroke', mix(C.dim, C.sky, seg(u, 0.3 + i * 0.1, 0.8 + i * 0.1) * R));
-      for (i = 0; i < wins.length; i++) {
-        var wp = seg(u, 0.5 + wins[i].d * 1.2, 0.7 + wins[i].d * 1.2) * R;
-        S(wins[i].n, 'fill', mix(C.line, i % 3 ? C.sky : C.lime, wp * (0.75 + 0.25 * Math.sin(u * 1.3 + i))));
-      }
-      for (i = 0; i < smoke.length; i++) {
-        a = mod(u * 0.55 + i / smoke.length, 1);
-        A(smoke[i], 'cx', 246 + a * 70 + Math.sin(a * 5 + i) * 6);
-        A(smoke[i], 'cy', 120 - a * 46);
-        A(smoke[i], 'r', 6 + a * 14);
-        S(smoke[i], 'fill', C.sub);
-        O(smoke[i], 0.3 * Math.sin(Math.PI * a) * seg(u, 0.4, 1) * R);
-      }
-      for (i = 0; i < parts.length; i++) {
-        var p = parts[i];
-        A(p.n, 'cx', 30 + mod(p.x - 30 + u * p.sp, 380));
-        A(p.n, 'cy', p.y + Math.sin(u * 0.8 + p.ph) * 8);
-        S(p.n, 'fill', i % 4 ? C.sub : C.lime);
-        O(p.n, 0.55 * seg(u, 0.3, 1.2) * R);
-      }
-      for (i = 0; i < rows.length; i++) {
-        var rw = rows[i], tp = seg(u, rw.at, rw.at + 0.45), on = seg(u, rw.at - 0.05, rw.at + 0.15) * R;
-        var n = tp <= 0 ? 0 : Math.ceil(rw.s.length * tp);
-        if (n !== rw.shown) { rw.t.textContent = rw.s.slice(0, n); rw.shown = n; }
-        O(rw.t, R);
-        S(rw.bg, 'fill', on > 0.001 ? 'rgba(168,214,92,' + f2(0.08 * on) + ')' : '#172234');
-        S(rw.bg, 'stroke', mix(C.line, '#4E6E3A', on));
-        S(rw.dot, 'fill', mix(C.dim, C.lime, on));
+  /* 01 현장: 공장과 굴뚝, 도시 건물, 연기 */
+  function bSite(g, D) {
+    var i;
+    plate(g, D, '#1E3A53');
+    street(g, -1.12, -2.46, 0.44, 4.92); dashes(g, -0.9, -2.46, 4.92, 'y');
+    street(g, -0.68, -0.34, 3.14, 0.44); dashes(g, -0.6, -0.12, 3.0, 'x');
+    /* 도시: 왼쪽 뒤 가장자리 */
+    var city = [[-2.3, -2.3, 0.92, 0.86, 1.75], [-2.3, -1.26, 0.92, 0.94, 2.3], [-2.3, -0.12, 0.92, 0.8, 1.25], [-2.3, 0.88, 0.92, 0.7, 1.6], [-2.3, 1.74, 0.92, 0.56, 0.8]];
+    for (i = 0; i < city.length; i++) tower(g, city[i][0], city[i][1], city[i][2], city[i][3], city[i][4], i + 3, i % 2 ? { top: '#46667F', left: '#2F4E69', right: '#213C54' } : null);
+    /* 산업단지: 굴뚝은 공장 뒤에 세운다 */
+    tile(g, V, -0.56, -2.34, 2.9, 1.9, { fill: '#172E43' });
+    var s1 = cyl(g, V, D, 0.0, -2.0, 0, 0.15, 2.75, { hole: true, r2: 0.115 });
+    var s2 = cyl(g, V, D, 0.75, -2.05, 0, 0.12, 2.2, { hole: true, r2: 0.09 });
+    [s1, s2].forEach(function (s, k) {   /* 굴뚝 띠 */
+      var y = s.top[1] + 26, r = s.rx * 1.02;
+      el('path', { d: 'M' + f2(s.top[0] - r) + ' ' + f2(y) + 'q' + f2(r) + ' ' + f2(r * 0.7) + ' ' + f2(r * 2) + ' 0v14q' + f2(-r) + ' ' + f2(r * 0.7) + ' ' + f2(-r * 2) + ' 0Z', fill: k ? '#C9D5DF' : '#D9835F', opacity: 0.85 }, g);
+    });
+    G.plant(g, V, D, -0.4, -1.75, 2.5, 1.2, 0.82, { teeth: 4, lit: true, nL: 7, nR: 3, seed: 2 });
+    /* 저장 탱크와 낮은 창고 */
+    shadow(g, 0.05, 0.85, 62, 0.35); shadow(g, 1.05, 0.85, 62, 0.35);
+    cyl(g, V, D, 0.0, 0.8, 0, 0.36, 0.62, { fill: D.metal, top: '#DDE6EE' });
+    cyl(g, V, D, 0.98, 0.8, 0, 0.36, 0.62, { fill: D.metal, top: '#DDE6EE' });
+    box(g, V, -0.3, 1.5, 0, 1.55, 0.72, 0.5, STEEL);
+    G.windows(g, V, -0.3, 1.5, 0.16, 1.55, 0.72, 'L', 5, 0.18, function (q) { return q !== 2; });
+    tree(g, D, 1.9, 0.6, 1); tree(g, D, 2.15, 1.15, 0.85); tree(g, D, 1.8, 1.7, 1.05); tree(g, D, 1.55, 2.2, 0.8);
+    var sm = [], sg = el('g', {}, g);
+    for (i = 0; i < 16; i++) sm.push({ n: G.puff(sg, D), s: i < 9 ? s1 : s2, k: i < 9 ? 1 : 0.76, ph: i < 9 ? i / 9 : (i - 9) / 7 + 0.05, w: rnd(i + 4) });
+    return function (c) {
+      for (i = 0; i < sm.length; i++) {
+        var q = sm[i], a = mod(c.m * 0.115 + q.ph, 1), e = Math.pow(a, 0.8);
+        S(q.n, 'cx', q.s.top[0] + (190 * e * a + Math.sin(a * 5 + q.w * 6) * 9 * a) * q.k);
+        S(q.n, 'cy', q.s.top[1] + 4 - (175 * e) * q.k);
+        S(q.n, 'r', (13 + 58 * e) * q.k);
+        O(q.n, Math.min(1, a * 9) * Math.pow(1 - a, 1.15) * 0.82);
       }
     };
   }
 
-  /* 02 측정 차량 · 이동 측정 */
-  var VAN_SP = 0.9, VAN_X0 = 30, VAN_RUN = 248;
-  function vanX(u) { return VAN_X0 + VAN_RUN * (0.5 - 0.5 * Math.cos(Math.max(u, 0) * VAN_SP)); }
-  function bCar(g) {
-    var k;
-    var road = el('line', { x1: 24, y1: 178, x2: 396, y2: 178, 'stroke-width': 2.5, 'stroke-linecap': 'round' }, g);
-    var xs = [104, 146, 188, 230, 272, 314], pts = [];
-    for (k = 0; k < xs.length; k++) {
-      var c = xs[k] - 56, first = Math.acos(clamp(1 - 2 * (c - VAN_X0) / VAN_RUN, -1, 1)) / VAN_SP;
-      pts.push({ ring: el('circle', { cx: xs[k], cy: 178, r: 6, fill: 'none', 'stroke-width': 2 }, g), dot: el('circle', { cx: xs[k], cy: 178, r: 5 }, g), at: first });
+  /* 02 측정: 도로 위 차량, 상공의 드론, 고정 측정소 */
+  var VAN0 = -1.35, VAN1 = 1.05;
+  function bMeasure(g, D) {
+    var i;
+    plate(g, D, '#1D3B4C');
+    tile(g, V, -2.46, -2.46, 4.92, 2.5, { fill: '#21434F' });
+    street(g, -2.46, 0.2, 4.92, 1.0); dashes(g, -2.4, 0.7, 4.8, 'x');
+    tile(g, V, -2.46, 0.14, 4.92, 0.06, { fill: '#58738A' }); tile(g, V, -2.46, 1.2, 4.92, 0.06, { fill: '#58738A' });
+    tree(g, D, -2.1, -2.1, 1.05); tree(g, D, -1.4, -2.2, 0.85); tree(g, D, -0.4, -2.2, 1); tree(g, D, -2.2, -1.2, 0.85); tree(g, D, 2.2, -0.5, 0.85);
+
+    /* 고정 측정소: 시료 흡입구가 있는 상자 */
+    shadow(g, 1.35, -1.1, 110, 0.3);
+    tile(g, V, 0.45, -1.95, 1.65, 1.5, { fill: '#36566B' });
+    box(g, V, 0.65, -1.75, 0, 1.25, 1.05, 0.98, WHITE);
+    box(g, V, 0.6, -1.8, 0.98, 1.35, 1.15, 0.08, STEEL);
+    wallY(g, -0.7, 0.65, 1.9, 0.14, 0.26, { fill: P.greenD });
+    wallX(g, 1.9, -1.75, -0.7, 0.14, 0.26, { fill: '#4C7A28' });
+    wallY(g, -0.7, 0.82, 1.42, 0.42, 0.8, { fill: '#12283B' });
+    wallX(g, 1.9, -1.4, -1.0, 0.0, 0.78, { fill: '#6D8397' });
+    var inA = cyl(g, V, D, 0.95, -1.4, 1.06, 0.035, 0.62, { fill: D.metal });
+    cyl(g, V, D, 0.95, -1.4, 1.6, 0.13, 0.13, { fill: D.metal, r2: 0.09, top: '#EEF3F7' });
+    cyl(g, V, D, 1.45, -1.35, 1.06, 0.035, 0.4, { fill: D.metal });
+    cyl(g, V, D, 1.45, -1.35, 1.42, 0.12, 0.12, { fill: D.metal, r2: 0.08, top: '#EEF3F7' });
+    var trace = el('polyline', { fill: 'none', stroke: P.green, 'stroke-width': 2.6, 'stroke-linejoin': 'round' }, g);
+
+    /* 이동 측정 결과: 지나간 자리마다 농도 기둥 */
+    var bars = [], BV = [0.2, 0.32, 0.52, 0.86, 0.7, 0.4, 0.24];
+    /* 드론 그림자는 차량보다 먼저 */
+    var dsh = shadow(g, -1.15, -0.95, 74, 0.34);
+    var vw = el('g', {}, g), van = G.van(vw, V, 'x+');
+    for (i = 0; i < BV.length; i++) {
+      var bx = -2.1 + i * 0.44, h = 0.12 + BV[i] * 0.5, col = G.heat(BV[i]);
+      bars.push({ b: box(g, V, bx, 1.42, 0, 0.26, 0.26, h, { top: mix(col, '#ffffff', 0.28), left: col, right: mix(col, '#0A1826', 0.38) }), x: bx, h: h, last: -1 });
     }
-    var van = el('g', {}, g), body = el('g', {}, van);
-    var inlet = el('path', { d: 'M22 4V-10M17 -10H29', fill: 'none', 'stroke-width': 3, 'stroke-linecap': 'round' }, body);
-    var shell = el('path', { d: 'M0 40V12Q0 4 8 4H86L106 22Q112 27 112 34V40Q112 44 108 44H4Q0 44 0 40Z', 'stroke-width': 2.5, 'stroke-linejoin': 'round' }, body);
-    var win = el('path', { d: 'M84 10H89L102 24H84Z' }, body);
-    var wheels = [];
-    for (k = 0; k < 2; k++) {
-      var wg = el('g', {}, body);
-      el('circle', { r: 10, fill: C.deep, 'stroke-width': 2.5 }, wg);
-      el('path', { d: 'M-6 0H6M0 -6V6', 'stroke-width': 2 }, wg);
-      wheels.push({ g: wg, x: k ? 88 : 24 });
-    }
-    var air = [];
-    for (k = 0; k < 3; k++) air.push(el('circle', { r: 2.6 }, body));
-    return function (u, R) {
-      var i, lit = seg(u, 0, 0.4) * R, x = vanX(u), dir = Math.sin(Math.max(u, 0) * VAN_SP) >= 0 ? 1 : -1;
-      S(road, 'stroke', mix(C.dim, C.sub, lit));
-      T(van, 'translate(' + f2(x) + ',124)');
-      T(body, dir > 0 ? '' : 'translate(112,0) scale(-1,1)');
-      var st = mix(C.dim, C.text, lit);
-      S(shell, 'stroke', st); S(shell, 'fill', C.card); S(inlet, 'stroke', mix(C.dim, C.lime, lit)); S(win, 'fill', mix(C.line, '#35506E', lit));
-      for (i = 0; i < 2; i++) {
-        T(wheels[i].g, 'translate(' + wheels[i].x + ',44) rotate(' + f2(x * 4 * dir) + ')');
-        wheels[i].g.setAttribute('stroke', st);
+    tree(g, D, -1.8, 2.2, 0.85); tree(g, D, 0.1, 2.2, 0.9);
+
+    /* 드론과 시료 채취 용기 */
+    var dg = el('g', {}, g), dr = G.drone(dg, D, 0.98);
+    var can = el('g', {}, dg);
+    el('path', { d: 'M-13 20V34M13 20V34', stroke: '#7F96AB', 'stroke-width': 3 }, can);
+    el('path', { d: 'M-22 38V66Q0 78 22 66V38Z', fill: D.metal }, can);
+    el('ellipse', { cx: 0, cy: 38, rx: 22, ry: 7, fill: '#EEF3F7' }, can);
+    el('path', { d: 'M-22 49Q0 60 22 49V56Q0 67 -22 56Z', fill: P.sky }, can);
+    var air = [], AIR = ['sSky', 'sGreen', 'sAmber', 'sSky'];
+    for (i = 0; i < 18; i++) air.push(el('circle', { r: 5, fill: D[AIR[i % 4]] }, g));
+    var dp = V.p(-1.15, -0.95, 2.0);
+    return function (c) {
+      /* 전체 보기를 벗어날 때 살짝 사라졌다가 출발점에 다시 나타난다 */
+      var x = c.reset < 0.5 && c.u < 9 ? lerp(VAN0, VAN1, eio(seg(c.u, 0.2, 4.8))) : VAN1;
+      var p = V.p(x, 0.7, 0), i2, a, q;
+      T(vw, p[0], p[1]);
+      O(vw, c.u > 0 || c.reset === 0 || c.reset === 1 ? 1 : Math.abs(c.reset * 2 - 1));
+      for (i2 = 0; i2 < bars.length; i2++) {
+        var b = bars[i2], v = c.reset >= 0.5 ? c.reset * 2 - 1 : eo(clamp((x - b.x + 0.35) / 0.42, 0, 1));
+        v = f2(Math.max(v, 0.06));
+        if (v !== b.last) { b.b.set(b.h * v); b.last = v; }
       }
-      for (i = 0; i < air.length; i++) {
-        var a = mod(u * 1.6 + i / 3, 1);
-        A(air[i], 'cx', 22 + Math.sin(i * 2.3) * 9 * (1 - a));
-        A(air[i], 'cy', -30 + a * 22);
-        S(air[i], 'fill', C.sky);
-        O(air[i], Math.sin(Math.PI * a) * lit);
+      var bob = Math.sin(c.m * 1.5) * 6, sway = Math.sin(c.m * 0.7) * 9;
+      T(dg, dp[0] + sway, dp[1] + bob);
+      S(dsh, 'rx', 74 - bob * 0.8);
+      for (i2 = 0; i2 < 4; i2++) S(dr.props[i2], 'rx', (i2 < 2 ? 32 : 40) * (0.55 + 0.45 * Math.abs(Math.sin(c.m * 23 + i2 * 1.3))));
+      /* 공기가 세 흡입구로 모인다 */
+      var tg = [[p[0] + van.inlet[0], p[1] + van.inlet[1], 62], [dp[0] + sway, dp[1] + bob + 46, 120], [inA.top[0], inA.top[1] - 8, 70]];
+      for (i2 = 0; i2 < air.length; i2++) {
+        q = tg[i2 % 3]; a = mod(c.m * 0.32 + i2 / air.length * 3.0 + rnd(i2), 1);
+        var th = i2 % 3 === 1 ? (i2 % 2 ? 0.3 : 2.84) + (rnd(i2 + 5) - 0.5) : -2.9 + rnd(i2 + 8) * 2.6, r = q[2] * (1 - eo(a) * 0.96);
+        S(air[i2], 'cx', q[0] + Math.cos(th) * r * 1.15); S(air[i2], 'cy', q[1] + Math.sin(th) * r * 0.8);
+        S(air[i2], 'r', 5.6 - 2.6 * a);
+        O(air[i2], Math.sin(Math.PI * a) * 0.95);
       }
-      for (i = 0; i < pts.length; i++) {
-        var pp = pts[i], on = u >= pp.at ? 1 : 0, rp = clamp((u - pp.at) / 0.7, 0, 1);
-        S(pp.dot, 'fill', on && R > 0 ? mix(C.dim, C.lime, R) : C.dim);
-        A(pp.ring, 'r', 6 + 16 * rp);
-        S(pp.ring, 'stroke', C.lime);
-        O(pp.ring, on ? (1 - rp) * R : 0);
+      var pts = [];
+      for (i2 = 0; i2 <= 16; i2++) {
+        var w = i2 + Math.floor(c.m * 6);
+        q = V.p(0.86 + i2 * 0.0325, -0.7, 0.6 + 0.09 * Math.sin(w * 0.55) + 0.05 * Math.sin(w * 1.3));
+        pts.push(f2(q[0]) + ',' + f2(q[1]));
       }
+      S(trace, 'points', pts.join(' '));
     };
   }
 
-  /* 02 드론 · 상공 시료 채취 */
-  function bDrone(g) {
-    var k;
-    var dr = el('g', {}, g);
-    var frame = el('g', { fill: 'none', 'stroke-width': 2.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, dr);
-    el('path', { d: 'M-64 -6H64M-56 -6V-13M56 -6V-13M-16 10L-24 20M16 10L24 20' }, frame);
-    var bodyR = el('rect', { x: -26, y: -12, width: 52, height: 20, rx: 8, 'stroke-width': 2.5 }, dr);
-    var props = [el('ellipse', { cx: -56, cy: -15, rx: 30, ry: 3.5 }, dr), el('ellipse', { cx: 56, cy: -15, rx: 30, ry: 3.5 }, dr)];
-    var tether = el('line', { x1: 0, y1: 8, x2: 0, y2: 30, 'stroke-width': 2 }, dr);
-    var bag = el('path', { d: 'M-16 0H16Q22 0 22 8V30Q22 40 12 40H-12Q-22 40 -22 30V8Q-22 0 -16 0Z', 'stroke-width': 2.2 }, dr);
-    var parts = [];
-    for (k = 0; k < 6; k++) parts.push({ n: el('circle', { r: 2.6 }, g), side: k % 2 ? 1 : -1, ph: k / 6, dy: (rnd(k + 3) - 0.5) * 30 });
-    return function (u, R) {
-      var i, lit = seg(u, 0, 0.4) * R, bob = Math.sin(Math.max(u, 0) * 2.2) * 4 * lit;
-      T(dr, 'translate(262,' + f2(98 + bob) + ')');
-      var st = mix(C.dim, C.text, lit);
-      frame.setAttribute('stroke', st);
-      S(bodyR, 'stroke', st); S(bodyR, 'fill', C.card);
-      for (i = 0; i < 2; i++) {
-        var rx = lit > 0 ? Math.max(4, 30 * Math.abs(Math.cos(u * 24 + i))) : 30;
-        A(props[i], 'rx', rx);
-        S(props[i], 'fill', mix(C.dim, C.sky, lit));
-        O(props[i], 0.55 + 0.45 * (1 - lit));
-      }
-      S(tether, 'stroke', mix(C.dim, C.sub, lit));
-      var inf = eo(seg(u, 0.6, 2.4)) * R;
-      T(bag, 'translate(0,30) scale(' + f2(0.4 + 0.6 * inf) + ')');
-      S(bag, 'stroke', mix(C.dim, C.sky, lit));
-      S(bag, 'fill', inf > 0.001 ? 'rgba(125,184,240,' + f2(0.08 + 0.22 * inf) + ')' : 'none');
-      for (i = 0; i < parts.length; i++) {
-        var p = parts[i], a = mod(u * 0.7 + p.ph, 1);
-        A(p.n, 'cx', 262 + p.side * (150 - 140 * a));
-        A(p.n, 'cy', 98 + 50 + p.dy * (1 - a) + bob);
-        S(p.n, 'fill', C.sky);
-        O(p.n, Math.sin(Math.PI * a) * 0.8 * seg(u, 0.6, 1.2) * R);
-      }
-    };
-  }
+  /* 03 분석: 실험대 위 장비, 떠 있는 성분 그래프, 확대한 입자 */
+  function bLab(g, D) {
+    var i;
+    plate(g, D, '#2A4760');
+    for (i = 0; i < 4; i++) tile(g, V, -2.46 + i * 1.23, -2.46, 0.02, 4.92, { fill: '#20394F' }), tile(g, V, -2.46, -2.46 + i * 1.23, 4.92, 0.02, { fill: '#20394F' });
+    /* 뒤쪽 벽: 길이 드나드는 자리는 비워 둔다 */
+    box(g, V, -0.35, -2.42, 0, 2.77, 0.1, 1.5, { top: '#6C879F', left: '#345069', right: '#243C53' });
+    box(g, V, -2.42, -0.7, 0, 0.1, 3.05, 1.5, { top: '#6C879F', left: '#2B455D', right: '#2C4861' });
+    /* 오른쪽 실험대 */
+    box(g, V, -0.1, -2.1, 0, 2.3, 0.85, 0.5, DESK); box(g, V, -0.16, -2.14, 0.5, 2.42, 0.95, 0.07, WHITE);
+    for (i = 1; i < 4; i++) wallY(g, -1.25, -0.1 + i * 0.575 - 0.01, -0.1 + i * 0.575 + 0.01, 0.04, 0.46, { fill: '#1D3449' });
+    /* 가스 성분 분석 장비 */
+    box(g, V, 0.0, -2.0, 0.57, 1.2, 0.7, 0.62, WHITE);
+    wallY(g, -1.3, 0.0, 1.2, 0.62, 0.7, { fill: P.greenD });
+    wallY(g, -1.3, 0.1, 0.62, 0.8, 1.1, { fill: '#10283A' });
+    var gsc = el('polyline', { fill: 'none', stroke: P.green, 'stroke-width': 2.2, points: G.pts(V, [[0.13, -1.3, 0.85], [0.22, -1.3, 0.87], [0.27, -1.3, 1.03], [0.32, -1.3, 0.87], [0.42, -1.3, 0.86], [0.47, -1.3, 0.96], [0.52, -1.3, 0.86], [0.59, -1.3, 0.85]]) }, g);
+    for (i = 0; i < 4; i++) wallY(g, -1.3, 0.74 + i * 0.1, 0.79 + i * 0.1, 0.82, 1.08, { fill: '#7C92A6' });
+    cyl(g, V, D, 0.35, -1.75, 1.19, 0.05, 0.3, { fill: D.metal }); cyl(g, V, D, 0.8, -1.75, 1.19, 0.09, 0.2, { fill: D.metal });
+    /* 시료 용기 */
+    for (i = 0; i < 4; i++) cyl(g, V, D, 1.45 + i * 0.2, -1.45, 0.57, 0.055, 0.22, { fill: [D.vGreen, D.vSky, D.vAmber, D.vSky][i], top: '#EAF0F5' });
+    box(g, V, 1.45, -2.0, 0.57, 0.65, 0.34, 0.42, STEEL);
+    /* 왼쪽 실험대: 전자현미경과 모니터 */
+    box(g, V, -2.2, -0.45, 0, 0.85, 2.6, 0.5, DESK); box(g, V, -2.26, -0.5, 0.5, 0.95, 2.7, 0.07, WHITE);
+    for (i = 1; i < 4; i++) wallX(g, -1.35, -0.45 + i * 0.65 - 0.01, -0.45 + i * 0.65 + 0.01, 0.04, 0.46, { fill: '#16293B' });
+    box(g, V, -2.1, -0.3, 0.57, 0.65, 0.75, 0.3, STEEL);
+    cyl(g, V, D, -1.78, 0.06, 0.87, 0.19, 0.24, { fill: D.metal, top: '#DDE6EE' });
+    cyl(g, V, D, -1.78, 0.06, 1.11, 0.125, 0.5, { fill: D.metal, top: '#DDE6EE' });
+    cyl(g, V, D, -1.78, 0.06, 1.61, 0.17, 0.16, { fill: D.metal, top: '#F1F5F9' });
+    box(g, V, -2.0, 0.8, 0.57, 0.1, 0.9, 0.62, DARK);
+    wallX(g, -1.9, 0.85, 1.65, 0.63, 1.14, { fill: '#163650' });
+    [[-1.9, 1.12, 0.92, 13, 'sSky'], [-1.9, 1.36, 0.82, 9, 'sGreen'], [-1.9, 1.45, 1.02, 7, 'sAmber']].forEach(function (a) {
+      var q = V.p(a[0], a[1], a[2]); el('ellipse', { cx: f2(q[0]), cy: f2(q[1]), rx: a[3], ry: a[3], fill: D[a[4]] }, g);
+    });
+    box(g, V, -1.72, 0.95, 0.57, 0.22, 0.6, 0.03, DARK);
 
-  /* 02 고정 측정 · 연속 측정 */
-  function bFixed(g) {
-    var k;
-    var st = el('g', { fill: 'none', 'stroke-width': 2.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, g);
-    var box = el('rect', { x: 40, y: 122, width: 112, height: 58, rx: 6 }, st);
-    el('path', { d: 'M128 122V80M64 180V188M128 180V188' }, st);
-    var scr = el('rect', { x: 54, y: 136, width: 46, height: 22, rx: 3 }, g);
-    var tip = el('circle', { cx: 128, cy: 76, r: 5 }, g);
-    var rings = [];
-    for (k = 0; k < 3; k++) rings.push(el('path', { fill: 'none', 'stroke-width': 2.2, 'stroke-linecap': 'round' }, g));
-    var axis = el('path', { d: 'M190 92V178H396', fill: 'none', 'stroke-width': 2, 'stroke-linecap': 'round' }, g);
-    var trace = el('polyline', { fill: 'none', 'stroke-width': 2.6, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, g);
-    var head = el('circle', { r: 4.5 }, g);
-    return function (u, R) {
-      var i, lit = seg(u, 0, 0.4) * R;
-      st.setAttribute('stroke', mix(C.dim, C.text, lit));
-      S(scr, 'fill', mix(C.line, '#2E4A3A', lit));
-      S(tip, 'fill', mix(C.dim, C.lime, lit));
-      for (i = 0; i < rings.length; i++) {
-        var a = mod(u / 1.2 + i / 3, 1), r = 10 + 34 * a;
-        A(rings[i], 'd', 'M' + f2(128 - r * 0.8) + ' ' + f2(76 - r * 0.6) + 'A' + f2(r) + ' ' + f2(r) + ' 0 0 1 ' + f2(128 + r * 0.8) + ' ' + f2(76 - r * 0.6));
-        S(rings[i], 'stroke', C.lime);
-        O(rings[i], (1 - a) * seg(u, 0.2, 0.6) * R);
-      }
-      S(axis, 'stroke', mix(C.dim, C.sub, lit));
-      var w = seg(u, 0.3, 1.5), n = 36, pts = [], last = null;
-      if (w > 0 && R > 0) {
-        var m = Math.max(2, Math.round(n * w));
-        for (i = 0; i < m; i++) {
-          var q = i + Math.max(u, 0) * 7;
-          var v = 0.5 + 0.22 * Math.sin(q * 0.31) + 0.14 * Math.sin(q * 0.83 + 1.3) + 0.06 * Math.sin(q * 1.9);
-          last = [196 + i * (196 / (n - 1)), 170 - 70 * v];
-          pts.push(f2(last[0]) + ',' + f2(last[1]));
-        }
-      }
-      A(trace, 'points', pts.join(' '));
-      S(trace, 'stroke', C.sky);
-      O(trace, R);
-      if (last) { A(head, 'cx', last[0]); A(head, 'cy', last[1]); }
-      S(head, 'fill', C.lime);
-      O(head, last ? R : 0);
-    };
-  }
-
-  /* 03 가스상 성분 분석 */
-  function bGas(g) {
-    var k;
-    var chips = chipRow(g, 28, 78, ['SIFT-MS'], 21, 10);
-    var X0 = 44, X1 = 432, YB = 300, YT = 150, N = 160;
-    var axis = el('path', { d: 'M' + X0 + ' 140V' + YB + 'H' + X1, fill: 'none', 'stroke-width': 2, 'stroke-linecap': 'round' }, g);
-    var PK = [[0.07, 0.34, 0.012], [0.15, 0.62, 0.01], [0.23, 0.26, 0.014], [0.32, 0.92, 0.009], [0.4, 0.44, 0.012], [0.49, 0.7, 0.01],
-      [0.56, 0.2, 0.014], [0.64, 0.55, 0.01], [0.72, 0.36, 0.012], [0.8, 0.84, 0.009], [0.88, 0.3, 0.012], [0.94, 0.5, 0.01]];
-    var P = [];
-    for (k = 0; k <= N; k++) {
-      var x = k / N, v = 0.03;
+    /* 떠 있는 성분 분석 그래프 판 */
+    var GX0 = -0.2, GX1 = 2.2, GY = -1.7, GZ0 = 1.72, GZ1 = 3.0;
+    var pan = el('g', {}, g);
+    poly(pan, V, [[GX1, GY - 0.07, GZ0], [GX1, GY, GZ0], [GX1, GY, GZ1], [GX1, GY - 0.07, GZ1]], { fill: '#0C1C2B' });
+    poly(pan, V, [[GX0, GY - 0.07, GZ1], [GX1, GY - 0.07, GZ1], [GX1, GY, GZ1], [GX0, GY, GZ1]], { fill: '#7FA0BB' });
+    wallY(pan, GY, GX0, GX1, GZ0, GZ1, { fill: D.glass });
+    for (i = 1; i < 4; i++) wallY(pan, GY, GX0 + 0.14, GX1 - 0.14, GZ0 + 0.16 + i * 0.26, GZ0 + 0.168 + i * 0.26, { fill: '#5C7A94', opacity: 0.6 });
+    wallY(pan, GY, GX0 + 0.14, GX1 - 0.14, GZ0 + 0.15, GZ0 + 0.17, { fill: P.sub });
+    var PK = [[0.08, 0.36, 0.014], [0.2, 0.66, 0.012], [0.31, 0.28, 0.015], [0.43, 0.95, 0.012], [0.55, 0.42, 0.014], [0.66, 0.74, 0.012], [0.79, 0.34, 0.014], [0.9, 0.58, 0.012]];
+    var area = el('polygon', { fill: D.curve }, pan), line = el('polyline', { fill: 'none', stroke: '#BFE3F5', 'stroke-width': 3, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, pan);
+    var N = 130, base = [], lastG = -1;
+    for (i = 0; i <= N; i++) {
+      var x = i / N, v = 0.02;
       for (var j = 0; j < PK.length; j++) v += PK[j][1] * Math.exp(-Math.pow(x - PK[j][0], 2) / (2 * PK[j][2] * PK[j][2]));
-      P.push([X0 + 6 + x * (X1 - X0 - 12), YB - 2 - (YB - YT) * Math.min(v, 1)]);
+      base.push([x, Math.min(v, 1)]);
     }
-    var allPts = [];
-    for (k = 0; k < P.length; k++) allPts.push(f2(P[k][0]) + ',' + f2(P[k][1]));
-    var ghost = el('polyline', { points: allPts.join(' '), fill: 'none', 'stroke-width': 1.8, 'stroke-linejoin': 'round' }, g);
-    var area = el('polygon', { stroke: 'none' }, g);
-    var curve = el('polyline', { fill: 'none', 'stroke-width': 2.6, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, g);
-    var cursor = el('line', { y1: YT - 8, y2: YB, 'stroke-width': 2, 'stroke-dasharray': '4 5' }, g);
-    var tops = [], TOP = [3, 9, 5];
-    for (k = 0; k < TOP.length; k++) {
-      var px = X0 + 6 + PK[TOP[k]][0] * (X1 - X0 - 12), py = YB - 2 - (YB - YT) * Math.min(1, PK[TOP[k]][1] + 0.03);
-      tops.push({ n: el('circle', { cx: f2(px), cy: f2(py - 10), r: 5 }, g), x: (px - X0 - 6) / (X1 - X0 - 12) });
-    }
-    var shown = -1;
-    return function (u, R) {
-      var i, lit = seg(u, 0, 0.4) * R;
-      setChip(chips[0], seg(u, 0.3, 0.55), R);
-      S(axis, 'stroke', mix(C.dim, C.sub, lit));
-      S(ghost, 'stroke', C.line);
-      var c = seg(u, 0.7, 2.7), m = Math.round(c * N);
-      if (R <= 0) m = 0;
-      if (m !== shown) {
-        shown = m;
-        if (m < 1) { A(curve, 'points', ''); A(area, 'points', ''); }
-        else {
-          var pts = allPts.slice(0, m + 1);
-          A(curve, 'points', pts.join(' '));
-          A(area, 'points', f2(P[0][0]) + ',' + (YB - 1) + ' ' + pts.join(' ') + ' ' + f2(P[m][0]) + ',' + (YB - 1));
-        }
+
+    /* 받침대 위 확대 입자: 작은 구가 뭉친 응집체 */
+    shadow(g, 0.62, 0.92, 120, 0.34);
+    cyl(g, V, D, 0.6, 0.85, 0, 0.72, 0.12, { fill: D.stack, top: '#4A6983' });
+    cyl(g, V, D, 0.6, 0.85, 0.12, 0.58, 0.1, { fill: D.metal, top: '#B9C8D5' });
+    var pc = V.p(0.6, 0.85, 0.22), pool = el('ellipse', { cx: f2(pc[0]), cy: f2(pc[1]), rx: 66, ry: 38, fill: '#0F2233', opacity: 0.4 }, g);
+    var cl = el('g', {}, g), balls = [];
+    var BL = [[-30, 10, -20, 25], [26, 14, -26, 24], [0, -26, -24, 26], [-46, -14, 0, 19], [46, -12, -4, 20], [-18, 34, 4, 22], [22, 38, 2, 19], [-24, -46, 4, 18], [26, -40, 6, 20], [0, 4, 20, 31], [-38, 16, 26, 15], [40, 20, 24, 16], [4, -34, 28, 15], [-8, 30, 34, 14], [24, -8, 36, 12], [-26, -14, 36, 11]];
+    var BC = ['sGrey', 'sBlack', 'sGrey', 'sGreen', 'sGrey', 'sGrey', 'sSky', 'sGrey', 'sBlack', 'sGrey', 'sAmber', 'sGrey', 'sSky', 'sGreen', 'sAmber', 'sSky'];
+    for (i = 0; i < BL.length; i++) balls.push({ n: el('circle', { fill: D[BC[i]] }, cl), p: BL[i] });
+    /* 앞쪽 바닥: 시료를 옮기는 연구자 */
+    person(g, D, -0.75, 0.95, 1.5, D.coat);
+    return function (c) {
+      var gp = c.g(0.7, 3.0), k = Math.round(gp * N), i2;
+      T(pan, 0, Math.sin(c.m * 0.9) * 5 + 26 * (1 - eo(c.g(0.1, 1.0))));
+      O(pan, 0.25 + 0.75 * c.g(0.1, 0.9));
+      if (k !== lastG) {
+        lastG = k;
+        var q = [];
+        for (i2 = 0; i2 <= k; i2++) { var a = V.p(GX0 + 0.16 + base[i2][0] * (GX1 - GX0 - 0.32), GY, GZ0 + 0.17 + base[i2][1] * 0.95); q.push(f2(a[0]) + ',' + f2(a[1])); }
+        var s0 = V.p(GX0 + 0.16, GY, GZ0 + 0.17), s1 = V.p(GX0 + 0.16 + base[k][0] * (GX1 - GX0 - 0.32), GY, GZ0 + 0.17);
+        line.setAttribute('points', k ? q.join(' ') : '');
+        area.setAttribute('points', k ? f2(s0[0]) + ',' + f2(s0[1]) + ' ' + q.join(' ') + ' ' + f2(s1[0]) + ',' + f2(s1[1]) : '');
       }
-      S(curve, 'stroke', C.sky); O(curve, R);
-      S(area, 'fill', 'rgba(125,184,240,.14)'); O(area, R);
-      var cx = X0 + 6 + c * (X1 - X0 - 12);
-      A(cursor, 'x1', cx); A(cursor, 'x2', cx);
-      S(cursor, 'stroke', C.lime);
-      O(cursor, c > 0 && c < 1 ? 0.8 * R : 0);
-      for (i = 0; i < tops.length; i++) {
-        var on = seg(c, tops[i].x + 0.02, tops[i].x + 0.08) * R;
-        S(tops[i].n, 'fill', C.lime);
-        O(tops[i].n, on);
-        A(tops[i].n, 'r', 5 * (0.4 + 0.6 * back(on)));
+      O(gsc, 0.7 + 0.3 * Math.sin(c.m * 2.2));
+      /* 앞뒤 순서가 뒤바뀌지 않을 만큼만 좌우로 흔든다 */
+      var rot = Math.sin(c.m * 0.55) * 0.34, cs = Math.cos(rot), sn = Math.sin(rot), k2 = 0.72 + 0.42 * eo(c.g(0.6, 2.2));
+      T(cl, pc[0], pc[1] - 92 + Math.sin(c.m * 1.1) * 5);
+      for (i2 = 0; i2 < balls.length; i2++) {
+        var b = balls[i2].p;
+        S(balls[i2].n, 'cx', (b[0] * cs + b[2] * sn) * k2); S(balls[i2].n, 'cy', b[1] * k2); S(balls[i2].n, 'r', b[3] * k2);
+      }
+      S(pool, 'rx', 50 + 18 * k2);
+    };
+  }
+
+  /* 04 추적: 농도 격자가 솟고, 바람을 거슬러 배출원으로 이어진다 */
+  function bTrace(g, D) {
+    var i, j;
+    plate(g, D, '#1A3448');
+    var NC = 10, CS = 0.44, X0 = -2.2, cells = [], vm = 0;
+    var SX = -1.72, SY = 1.72, R2 = Math.SQRT1_2;   /* 배출원은 왼쪽 모서리, 바람은 화면 오른쪽으로 */
+    for (j = 0; j < NC; j++) for (i = 0; i < NC; i++) {
+      var x = X0 + (i + 0.5) * CS, y = X0 + (j + 0.5) * CS, dx = x - SX, dy = y - SY, al = (dx - dy) * R2, cr = (dx + dy) * R2, v = 0;
+      if (al > 0) { var sp = 0.2 + 0.115 * al, aa = Math.pow(al / 1.75, 1.35); v = Math.exp(-cr * cr / (2 * sp * sp)) * aa * Math.exp(1 - aa); }
+      if (i < 3 && j > 6) continue;   /* 배출원 자리 */
+      cells.push({ x: x, y: y, v: v, al: al, n: i + j });
+      if (v > vm) vm = v;
+    }
+    cells.sort(function (a, b) { return a.n - b.n; });
+    /* 낮은 칸은 바닥 판, 높은 칸만 기둥으로 */
+    cells.forEach(function (c) { c.v = c.v / vm; if (c.v < 0.09) tile(g, V, c.x - 0.2, c.y - 0.2, 0.4, 0.4, { fill: mix('#24485A', '#3B6B57', clamp(c.v * 8 + rnd(c.x * 9 + c.y * 5) * 0.3, 0, 1)) }); });
+    var cols = [], hot = null;
+    cells.forEach(function (c) {
+      if (c.v < 0.09) return;
+      var col = G.heat(c.v), h = 0.05 + Math.pow(c.v, 1.15) * 1.35;
+      var o = { b: box(g, V, c.x - 0.2, c.y - 0.2, 0, 0.4, 0.4, 0.05, { top: mix(col, '#ffffff', 0.24), left: mix(col, '#0A1826', 0.12), right: mix(col, '#0A1826', 0.42) }), h: h, at: 0.5 + c.al * 0.42, last: -1 };
+      if (!hot || c.v > hot.v) hot = { v: c.v, x: c.x, y: c.y, h: h };
+      cols.push(o);
+    });
+    /* 배출원 */
+    tile(g, V, -2.3, 1.0, 1.24, 1.3, { fill: '#2A485F' });
+    var st = cyl(g, V, D, -1.95, 1.3, 0, 0.085, 1.4, { hole: true });
+    G.plant(g, V, D, -2.15, 1.42, 1.0, 0.72, 0.42, { teeth: 3, lit: true, nL: 4, nR: 3 });
+    /* 기상 관측 기둥 */
+    shadow(g, 1.75, 1.75, 26, 0.4);
+    cyl(g, V, D, 1.75, 1.75, 0, 0.1, 0.08, { fill: D.metal });
+    var mast = cyl(g, V, D, 1.75, 1.75, 0.06, 0.026, 1.35, { fill: D.metal });
+    el('path', { d: 'M' + f2(mast.top[0] - 30) + ' ' + f2(mast.top[1] + 14) + 'h60v5h-60Z', fill: '#B7C5D2' }, g);
+    var cups = [], cg = el('g', {}, g);
+    for (i = 0; i < 3; i++) cups.push(el('circle', { r: 7, fill: D.sWhite }, cg));
+    el('path', { d: 'M' + f2(mast.top[0] + 6) + ' ' + f2(mast.top[1] + 32) + 'l46 -4v8Z', fill: P.sky }, g);
+    el('path', { d: 'M' + f2(mast.top[0] - 6) + ' ' + f2(mast.top[1] + 27) + 'h-26l-10 -9v28l10 -9h26Z', fill: '#DCE6EF' }, g);
+    /* 바람: 끝이 가늘어지는 흐름 */
+    var wind = [];
+    for (i = 0; i < 9; i++) wind.push({ n: el('path', { d: 'M-95 0Q-20 -5 60 -2.2Q66 0 60 2.2Q-20 1 -95 0Z', fill: '#CDE6F4' }, g), y: -150 + i * 32 + rnd(i) * 14, ph: rnd(i + 20), k: 0.7 + rnd(i + 40) * 0.6 });
+    /* 고농도 지역 → 배출원으로 거슬러 가는 곡선 */
+    var a0 = V.p(hot.x, hot.y, hot.h + 0.1), a1 = [st.top[0], st.top[1] - 8], am = [(a0[0] + a1[0]) / 2, Math.min(a0[1], a1[1]) - 120], arc = [];
+    for (i = 0; i <= 60; i++) { var q = i / 60; arc.push([(1 - q) * (1 - q) * a0[0] + 2 * q * (1 - q) * am[0] + q * q * a1[0], (1 - q) * (1 - q) * a0[1] + 2 * q * (1 - q) * am[1] + q * q * a1[1]]); }
+    var und = el('polyline', { fill: 'none', stroke: '#06101A', 'stroke-width': 11, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: 0.35 }, g);
+    var arcL = el('polyline', { fill: 'none', stroke: P.text, 'stroke-width': 4.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, g);
+    var run = [], lastK = -1;
+    for (i = 0; i < 5; i++) run.push(el('circle', { r: 8.5, fill: D.sWhite }, g));
+    var end = el('circle', { cx: f2(a1[0]), cy: f2(a1[1]), fill: D.sWhite }, g), sta = el('circle', { cx: f2(a0[0]), cy: f2(a0[1]), fill: D.sWhite }, g);
+    return function (c) {
+      var i2, a, k;
+      for (i2 = 0; i2 < cols.length; i2++) {
+        var o = cols[i2], v2 = f2(eo(c.g(o.at, o.at + 1.0)));
+        if (v2 !== o.last) { o.last = v2; o.b.set(0.05 + (o.h - 0.05) * v2); }
+      }
+      for (i2 = 0; i2 < wind.length; i2++) {
+        var w = wind[i2]; a = mod(c.m * 0.13 * w.k + w.ph, 1);
+        T(w.n, -330 + a * 660, w.y);
+        O(w.n, Math.sin(Math.PI * a) * 0.5 * c.g(0.3, 1.2));
+      }
+      for (i2 = 0; i2 < 3; i2++) { a = c.m * 3 + i2 * 2.094; S(cups[i2], 'cx', mast.top[0] + Math.cos(a) * 20); S(cups[i2], 'cy', mast.top[1] - 4 + Math.sin(a) * 7); }
+      k = Math.round(60 * eio(c.g(2.3, 3.7)));
+      if (k !== lastK) {
+        lastK = k;
+        var s = arc.slice(0, k + 1).map(function (q2) { return f2(q2[0]) + ',' + f2(q2[1]); }).join(' ');
+        und.setAttribute('points', k ? s : ''); arcL.setAttribute('points', k ? s : '');
+      }
+      S(sta, 'r', 11 * eo(c.g(2.1, 2.4))); S(end, 'r', 11 * eo(c.g(3.6, 3.9)));
+      for (i2 = 0; i2 < run.length; i2++) {
+        a = mod(c.m * 0.22 + i2 / run.length, 1); var qp = arc[Math.round(a * 60)];
+        S(run[i2], 'cx', qp[0]); S(run[i2], 'cy', qp[1]);
+        O(run[i2], a * 60 < k ? Math.min(1, Math.sin(Math.PI * a) * 3) : 0);
       }
     };
   }
 
-  /* 03 단일 입자 분석 */
-  var CLIPS = 0;
-  function bParticle(g, uidp) {
-    var k;
-    var chips = chipRow(g, 28, 78, ['형광 현미경', '라만 분광', 'SEM/EDX'], 21, 10);
-    var LX = 318, LY = 226, LR = 76;
-    var small = el('circle', { cx: 74, cy: 236, r: 7 }, g);
-    var conn = el('path', { d: 'M80 231L' + LX + ' ' + (LY - LR) + 'M80 241L' + LX + ' ' + (LY + LR), fill: 'none', 'stroke-width': 1.8, 'stroke-dasharray': '5 6' }, g);
-    var lens = el('circle', { cx: LX, cy: LY, r: LR, 'stroke-width': 2.2 }, g);
-    var cid = 'flclip' + uidp + '-' + (CLIPS++);
-    var cp = el('clipPath', { id: cid }, g);
-    el('circle', { cx: LX, cy: LY, r: LR - 2 }, cp);
-    var inner = el('g', { 'clip-path': 'url(#' + cid + ')' }, g);
-    var pg = el('g', {}, inner);
-    var d = '';
-    for (k = 0; k <= 48; k++) {
-      var th = k / 48 * Math.PI * 2, r = 50 * (1 + 0.09 * Math.sin(3 * th) + 0.06 * Math.sin(5 * th + 1) + 0.04 * Math.sin(7 * th + 2));
-      d += (k ? 'L' : 'M') + f2(Math.cos(th) * r) + ' ' + f2(Math.sin(th) * r);
+  /* 05 활용: 논문과 측정 플랫폼 화면 */
+  function bUse(g, D) {
+    var i, j;
+    plate(g, D, '#23405A');
+    tile(g, V, -1.5, -1.5, 3.8, 2.3, { fill: '#2C4C68' });
+    tree(g, D, -2.1, -0.4, 0.95); tree(g, D, -2.2, 0.3, 0.8);
+    /* 큰 화면 */
+    var SX0 = -1.35, SX1 = 2.25, SY = -1.55, Z0 = 0.5, Z1 = 2.72;
+    tile(g, V, SX0, SY - 0.2, 3.7, 0.95, { fill: '#0B1825', opacity: 0.4 });
+    box(g, V, -0.85, SY - 0.16, 0, 0.22, 0.3, 0.6, STEEL); box(g, V, 1.55, SY - 0.16, 0, 0.22, 0.3, 0.6, STEEL);
+    box(g, V, SX0, SY - 0.16, Z0, SX1 - SX0, 0.16, Z1 - Z0, { top: '#9DB2C5', left: '#0C1B29', right: '#50697F' });
+    wallY(g, SY, SX0 + 0.06, SX1 - 0.06, Z0 + 0.06, Z1 - 0.06, { fill: D.screen });
+    /* 화면 왼쪽: 농도 지도 */
+    var MX = SX0 + 0.18, MZ = Z0 + 0.2, map = [];
+    wallY(g, SY, MX, MX + 1.86, MZ, MZ + 1.82, { fill: '#1B3A52' });
+    for (i = 0; i < 9; i++) for (j = 0; j < 9; j++) {
+      var dx = i - 5.4, dz = j - 5.2, v = Math.exp(-(dx * dx * 0.09 + dz * dz * 0.17 + dx * dz * -0.1)) * 1.02 + rnd(i * 11 + j) * 0.08;
+      var c0 = v > 0.2 ? G.heat(v) : mix('#234A5C', '#4C7F58', v * 4);
+      map.push({ n: wallY(g, SY, MX + 0.03 + i * 0.2 + 0.012, MX + 0.03 + i * 0.2 + 0.188, MZ + 0.02 + j * 0.198 + 0.01, MZ + 0.02 + j * 0.198 + 0.188, { fill: c0 }), d: (i + 8 - j) / 16 });
     }
-    var blob = el('path', { d: d + 'Z', 'stroke-width': 2.4, 'stroke-linejoin': 'round' }, pg);
-    var INC = [[-18, -14, 7, 'sky'], [14, -20, 5, 'lime'], [22, 10, 8, 'sky'], [-6, 18, 6, 'lime'], [-26, 8, 4, 'sub'], [4, -2, 4, 'sub'], [30, -6, 3.5, 'lime']], incs = [];
-    for (k = 0; k < INC.length; k++) incs.push({ n: el('circle', { cx: INC[k][0], cy: INC[k][1], r: INC[k][2] }, pg), c: C[INC[k][3]], at: 2.2 + k * 0.08 });
-    var scan = el('line', { x1: LX - LR, x2: LX + LR, 'stroke-width': 2 }, inner);
-    return function (u, R) {
-      var i, lit = seg(u, 0, 0.4) * R;
-      for (i = 0; i < chips.length; i++) setChip(chips[i], seg(u, 0.3 + i * 0.6, 0.55 + i * 0.6), R);
-      S(small, 'fill', mix(C.dim, C.sub, lit));
-      S(conn, 'stroke', mix(C.line, C.dim, lit));
-      O(conn, 0.5 + 0.5 * seg(u, 1.3, 1.7) * R);
-      S(lens, 'stroke', mix(C.dim, C.sub, seg(u, 1.2, 1.6) * R));
-      S(lens, 'fill', C.deep);
-      var gp = seg(u, 1.6, 2.6) * R, sc = 0.12 + 0.88 * (gp > 0 ? back(gp) : 0);
-      T(pg, 'translate(' + LX + ' ' + LY + ') rotate(' + f2(Math.max(u, 0) * 6) + ') scale(' + f2(sc) + ')');
-      S(blob, 'fill', '#1D2C42');
-      S(blob, 'stroke', mix(C.dim, C.lime, gp));
-      for (i = 0; i < incs.length; i++) {
-        S(incs[i].n, 'fill', incs[i].c);
-        O(incs[i].n, seg(u, incs[i].at, incs[i].at + 0.3) * R);
+    /* 화면 오른쪽: 시간별 농도와 지점별 막대 */
+    var RX = MX + 2.02, RW = SX1 - 0.18 - RX, bars = [], BH = [0.42, 0.66, 0.5, 0.9, 0.6, 0.74], lastB = -1;
+    wallY(g, SY, RX, RX + RW, MZ + 0.98, MZ + 1.82, { fill: '#1B3A52' }); wallY(g, SY, RX, RX + RW, MZ, MZ + 0.86, { fill: '#1B3A52' });
+    for (i = 0; i < 6; i++) bars.push(el('polygon', { fill: i === 3 ? P.amber : P.greenD }, g));
+    var ln = el('polyline', { fill: 'none', stroke: P.sky, 'stroke-width': 3.4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, g);
+    poly(g, V, [[SX0 + 0.06, SY, Z1 - 0.06], [SX0 + 1.5, SY, Z1 - 0.06], [SX0 + 0.5, SY, Z0 + 0.06], [SX0 + 0.06, SY, Z0 + 0.06]], { fill: '#ffffff', opacity: 0.045 });
+    /* 조작대와 사람 */
+    box(g, V, 0.05, -0.35, 0, 1.7, 0.5, 0.42, DESK); box(g, V, 0.0, -0.4, 0.42, 1.8, 0.6, 0.06, WHITE);
+    box(g, V, 0.35, -0.25, 0.48, 0.4, 0.26, 0.03, DARK); box(g, V, 1.05, -0.25, 0.48, 0.4, 0.26, 0.03, DARK);
+    person(g, D, 0.45, 0.6, 1.4, D.body); person(g, D, 1.3, 0.62, 1.45, D.coat); person(g, D, 2.0, 0.15, 1.35, D.body);
+    /* 논문 더미: 한 권씩 내려와 쌓인다 */
+    tile(g, V, -2.1, 0.92, 1.98, 1.5, { fill: '#0B1825', opacity: 0.34 });
+    var papers = [], off = [[0, 0], [0.07, -0.05], [-0.04, 0.05], [0.05, 0.03], [-0.02, -0.03], [0.02, 0.02]];
+    for (i = 0; i < off.length; i++) {
+      var pg = el('g', {}, g), x0 = -2.05 + off[i][0], y0 = 0.86 + off[i][1], z = i * 0.115;
+      box(pg, V, x0, y0, z, 1.75, 1.32, 0.09, { top: '#EDF2F6', left: '#C3CFDA', right: '#96A8B8' });
+      box(pg, V, x0, y0 + 1.318, z + 0.03, 1.75, 0.004, 0.012, { top: '#A3B4C3', left: '#A3B4C3', right: '#A3B4C3' });
+      if (i === off.length - 1) {
+        var zt = z + 0.09;   /* 맨 위 표지: 제목, 본문, 그래프 */
+        tile(pg, V, x0 + 0.12, y0 + 0.12, 0.13, 1.0, { fill: '#1D4E86' }, zt); tile(pg, V, x0 + 0.31, y0 + 0.12, 0.06, 0.62, { fill: '#8195A8' }, zt);
+        for (j = 0; j < 9; j++) tile(pg, V, x0 + 0.5 + j * 0.125, y0 + 0.12, 0.045, j % 4 === 3 ? 0.32 : 0.48, { fill: '#A9B8C6' }, zt);
+        tile(pg, V, x0 + 0.5, y0 + 0.68, 1.1, 0.52, { fill: '#D3DEE7' }, zt);
+        for (j = 0; j < 5; j++) { var hh = [0.22, 0.36, 0.44, 0.3, 0.18][j], cc = G.heat([0.1, 0.45, 0.9, 0.5, 0.2][j]); box(pg, V, x0 + 0.58 + j * 0.2, y0 + 0.86, zt, 0.12, 0.14, hh * 0.8, { top: mix(cc, '#ffffff', 0.25), left: cc, right: mix(cc, '#0A1826', 0.35) }); }
       }
-      var sa = mod(Math.max(u, 0) * 0.45, 1);
-      A(scan, 'y1', LY - LR + sa * LR * 2); A(scan, 'y2', LY - LR + sa * LR * 2);
-      S(scan, 'stroke', C.lime);
-      O(scan, 0.55 * seg(u, 2.8, 3.1) * R);
-    };
-  }
-
-  /* 04 배출원 추적 */
-  function bTrace(g) {
-    var i, j, k;
-    var chips = chipRow(g, 28, 76, ['공간 통계', '기상 자료'], 23, 10);   /* 16:9 좁은 무대에서도 12px 이상 */
-    var X0 = 28, Y0 = 140, MW = 444, MH = 352, NC = 9, NR = 7, CW = MW / NC, CH = MH / NR;
-    var frame = el('rect', { x: X0 - 4, y: Y0 - 4, width: MW + 8, height: MH + 8, rx: 10, fill: 'none', 'stroke-width': 1.6 }, g);
-    var SX = X0 + 1.4 * CW, SY = Y0 + 5.5 * CH, WX = 0.8, WY = -0.6;
-    var cells = [], vmax = 0;
-    for (i = 0; i < NC; i++) for (j = 0; j < NR; j++) {
-      var cx = X0 + (i + 0.5) * CW, cy = Y0 + (j + 0.5) * CH, dx = cx - SX, dy = cy - SY;
-      var al = dx * WX + dy * WY, cr = Math.abs(dx * WY - dy * WX), v = 0;
-      if (al > 0) {
-        var sp = 0.5 * CW + 0.24 * al, aa = al / (3.4 * CW), fa = aa * Math.exp(1 - aa);
-        v = Math.exp(-cr * cr / (2 * sp * sp)) * fa;
-      }
-      cells.push({ n: el('rect', { x: f2(X0 + i * CW + 2), y: f2(Y0 + j * CH + 2), width: f2(CW - 4), height: f2(CH - 4), rx: 6 }, g), v: v, i: i, j: j, cx: cx, cy: cy });
-      if (v > vmax) vmax = v;
+      papers.push(pg);
     }
-    var hot = null;
-    for (k = 0; k < cells.length; k++) {
-      var c = cells[k];
-      c.v = Math.max(c.v / vmax, 0.05 + 0.08 * rnd(c.i * 31 + c.j * 7));
-      var col = c.v < 0.5 ? mix(C.green, C.lime, c.v / 0.5) : mix(C.lime, C.orange, (c.v - 0.5) / 0.5);
-      c.col = col;
-      c.at = 0.6 + (c.i + (NR - 1 - c.j) * 0.55) / (NC + NR * 0.55) * 1.5;
-      if (c.v >= 0.8) {
-        if (!hot) hot = { x0: c.i, x1: c.i, y0: c.j, y1: c.j, sx: 0, sy: 0, n: 0 };
-        hot.x0 = Math.min(hot.x0, c.i); hot.x1 = Math.max(hot.x1, c.i); hot.y0 = Math.min(hot.y0, c.j); hot.y1 = Math.max(hot.y1, c.j);
-        hot.sx += c.cx; hot.sy += c.cy; hot.n++;
+    tree(g, D, 2.1, 1.7, 1); tree(g, D, 1.5, 2.15, 0.85); tree(g, D, 0.75, 2.1, 0.95);
+    return function (c) {
+      var i2, e;
+      for (i2 = 0; i2 < papers.length; i2++) {
+        e = i2 ? eo(c.g(0.2 + i2 * 0.32, 0.95 + i2 * 0.32)) : 1;
+        T(papers[i2], 0, -170 * (1 - e)); O(papers[i2], e * 1.4);
       }
-    }
-    var HX = hot.sx / hot.n, HY = hot.sy / hot.n;
-    var box = el('rect', { x: f2(X0 + hot.x0 * CW - 3), y: f2(Y0 + hot.y0 * CH - 3), width: f2((hot.x1 - hot.x0 + 1) * CW + 6), height: f2((hot.y1 - hot.y0 + 1) * CH + 6), rx: 10, fill: 'none', 'stroke-width': 2.6, 'stroke-dasharray': '10 7' }, g);
-    var wind = [], WB = [[80, 470], [200, 420], [120, 300], [300, 330], [240, 220]], wAng = Math.atan2(WY, WX) * 180 / Math.PI;
-    var wG = el('g', { fill: 'none', 'stroke-width': 2.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, g);
-    for (k = 0; k < WB.length; k++) wind.push(el('path', { d: 'M-16 0H12M3 -8L13 0L3 8' }, wG));
-    var tr = el('line', { x1: f2(HX), y1: f2(HY), x2: f2(HX), y2: f2(HY), 'stroke-width': 3, 'stroke-dasharray': '0.1 9', 'stroke-linecap': 'round' }, g);
-    var head = el('path', { d: 'M-10 -8L2 0L-10 8', fill: 'none', 'stroke-width': 3, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, g);
-    var tAng = Math.atan2(SY - HY, SX - HX) * 180 / Math.PI;
-    var src = el('g', {}, g);
-    var srcP = el('path', { d: 'M-18 12V-2L-9 -8V-2L0 -8V-2H5V-22H12V12Z', 'stroke-width': 2.4, 'stroke-linejoin': 'round' }, src);
-    var puff = el('circle', { cx: 9, cy: -30, r: 5 }, src);
-    return function (u, R) {
-      var k2, lit = seg(u, 0, 0.4) * R;
-      setChip(chips[0], seg(u, 0.3, 0.55), R);
-      setChip(chips[1], seg(u, 0.8, 1.05), R);
-      S(frame, 'stroke', mix(C.line, C.dim, lit));
-      for (k2 = 0; k2 < cells.length; k2++) {
-        var c2 = cells[k2], on = seg(u, c2.at, c2.at + 0.3) * R;
-        S(c2.n, 'fill', on > 0.01 ? c2.col : C.cell);
-        O(c2.n, on > 0.01 ? (0.25 + 0.7 * c2.v) * on + (1 - on) * 0.9 : 1);
+      for (i2 = 0; i2 < map.length; i2++) O(map[i2].n, 0.16 + 0.84 * c.g(0.5 + map[i2].d * 1.5, 1.0 + map[i2].d * 1.5));
+      var bp = f2(eo(c.g(1.2, 2.4)));
+      if (bp !== lastB) {
+        lastB = bp;
+        for (i2 = 0; i2 < 6; i2++) { var bx = RX + 0.1 + i2 * (RW - 0.2) / 6; bars[i2].setAttribute('points', G.pts(V, [[bx, SY, MZ + 0.08], [bx + 0.11, SY, MZ + 0.08], [bx + 0.11, SY, MZ + 0.09 + BH[i2] * 0.7 * bp], [bx, SY, MZ + 0.09 + BH[i2] * 0.7 * bp]])); }
       }
-      var bp = seg(u, 2.3, 2.6) * R;
-      S(box, 'stroke', C.text);
-      O(box, bp);
-      A(box, 'stroke-dashoffset', -Math.max(u, 0) * 14);
-      var wv = seg(u, 0.9, 1.3) * R;
-      wG.setAttribute('stroke', C.sky);
-      for (k2 = 0; k2 < wind.length; k2++) {
-        var a = mod(Math.max(u, 0) * 40 + k2 * 23, 110);
-        T(wind[k2], 'translate(' + f2(WB[k2][0] + WX * a) + ',' + f2(WB[k2][1] + WY * a) + ') rotate(' + f2(wAng) + ')');
-        O(wind[k2], 0.85 * Math.sin(Math.PI * a / 110) * wv);
+      var n = Math.round(20 * c.g(1.0, 2.6)), pt = [];
+      for (i2 = 0; i2 <= n; i2++) {
+        var q = V.p(RX + 0.1 + i2 / 20 * (RW - 0.2), SY, MZ + 1.38 + 0.17 * Math.sin(i2 * 0.62 + c.m * 0.5) + 0.1 * Math.sin(i2 * 1.31 + c.m * 0.8));
+        pt.push(f2(q[0]) + ',' + f2(q[1]));
       }
-      var e = eio(seg(u, 2.9, 3.9));
-      var ex = lerp(HX, SX + 16, e), ey = lerp(HY, SY - 12, e);
-      A(tr, 'x2', ex); A(tr, 'y2', ey);
-      S(tr, 'stroke', C.lime); S(head, 'stroke', C.lime);
-      O(tr, seg(u, 2.85, 2.95) * R);
-      O(head, seg(u, 2.85, 2.95) * (1 - seg(u, 3.9, 4.1)) * R);
-      T(head, 'translate(' + f2(ex) + ',' + f2(ey) + ') rotate(' + f2(tAng) + ')');
-      var sp2 = seg(u, 3.8, 4.2) * R;
-      O(src, sp2);
-      T(src, 'translate(' + f2(SX) + ',' + f2(SY + 4) + ') scale(' + f2(0.6 + 0.4 * back(sp2)) + ')');
-      S(srcP, 'fill', C.card); S(srcP, 'stroke', C.lime);
-      S(puff, 'fill', C.sub);
-      O(puff, 0.5 + 0.3 * Math.sin(Math.max(u, 0) * 3));
-    };
-  }
-
-  /* 05 논문 */
-  function bPaper(g) {
-    var k, papers = [];
-    for (k = 0; k < 3; k++) {
-      var pg = el('g', {}, g);
-      var sh = el('path', { d: 'M0 0H58L78 20V104H0Z', 'stroke-width': 2.4, 'stroke-linejoin': 'round' }, pg);
-      var ln = el('path', { d: 'M58 0V20H78M14 38H62M14 52H62M14 66H62M14 80H44', fill: 'none', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, pg);
-      papers.push({ g: pg, sh: sh, ln: ln, x: 138 + k * 24, y: 86 + k * 18, at: 0.3 + k * 0.5 });
-    }
-    var link = linkText(g, 28, 270, '논문 모션 보기', 22);
-    return function (u, R) {
-      for (var i = 0; i < papers.length; i++) {
-        var p = papers[i], e = eo(seg(u, p.at, p.at + 0.45)) * R;
-        T(p.g, 'translate(' + p.x + ',' + f2(p.y - 34 * (1 - e)) + ')');
-        O(p.g, e);
-        S(p.sh, 'fill', C.card); S(p.sh, 'stroke', i === 2 ? C.lime : C.text);
-        S(p.ln, 'stroke', C.sub);
-      }
-      setLink(link, seg(u, 1.9, 2.2), R);
-    };
-  }
-
-  /* 05 측정 플랫폼 */
-  function bPlatform(g) {
-    var k;
-    var fr = el('rect', { x: 28, y: 82, width: 344, height: 152, rx: 10, 'stroke-width': 2.2 }, g);
-    var chrome = [];
-    for (k = 0; k < 3; k++) chrome.push(el('circle', { cx: 44 + k * 13, cy: 97, r: 3.5 }, g));
-    var map = el('rect', { x: 40, y: 112, width: 132, height: 110, rx: 6 }, g);
-    var grid = el('path', { d: 'M84 112V222M128 112V222M40 149H172M40 186H172', fill: 'none', 'stroke-width': 1.4 }, g);
-    var MD = [[62, 130, 'green'], [108, 128, 'green'], [150, 160, 'orange'], [70, 200, 'green'], [118, 176, 'lime'], [154, 206, 'green']], mdots = [];
-    for (k = 0; k < MD.length; k++) mdots.push({ n: el('circle', { cx: MD[k][0], cy: MD[k][1], r: 6 }, g), c: C[MD[k][2]], at: 0.4 + k * 0.12 });
-    var bars = [], BH = [0.45, 0.7, 0.55, 0.9, 0.62, 0.78];
-    for (k = 0; k < BH.length; k++) bars.push(el('rect', { x: 192 + k * 28, width: 16, rx: 3 }, g));
-    var base = el('line', { x1: 186, y1: 222, x2: 360, y2: 222, 'stroke-width': 1.6 }, g);
-    var spark = el('polyline', { fill: 'none', 'stroke-width': 2.4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, g);
-    var link = linkText(g, 28, 270, '대표 과제 보기', 22);
-    return function (u, R) {
-      var i, lit = seg(u, 0, 0.4) * R;
-      S(fr, 'stroke', mix(C.dim, C.text, lit)); S(fr, 'fill', '#111A28');
-      for (i = 0; i < 3; i++) S(chrome[i], 'fill', mix(C.line, i ? C.dim : C.lime, lit));
-      S(map, 'fill', C.cell);
-      S(grid, 'stroke', C.line);
-      for (i = 0; i < mdots.length; i++) {
-        var on = seg(u, mdots[i].at, mdots[i].at + 0.25) * R;
-        S(mdots[i].n, 'fill', mdots[i].c);
-        O(mdots[i].n, on);
-        A(mdots[i].n, 'r', 6 * (0.5 + 0.5 * back(on)) + (on > 0.99 ? Math.sin(u * 3 + i) * 0.8 : 0));
-      }
-      for (i = 0; i < bars.length; i++) {
-        var h = 70 * BH[i] * eo(seg(u, 0.5 + i * 0.08, 1.1 + i * 0.08)) * R * (0.92 + 0.08 * Math.sin(u * 1.7 + i));
-        A(bars[i], 'y', 221 - h); A(bars[i], 'height', Math.max(h, 0));
-        S(bars[i], 'fill', i === 3 ? C.lime : C.green);
-      }
-      S(base, 'stroke', mix(C.line, C.dim, lit));
-      var w = seg(u, 0.4, 1.4) * R, pts = [];
-      if (w > 0) {
-        var m = Math.max(2, Math.round(18 * w));
-        for (i = 0; i < m; i++) {
-          var v = 0.5 + 0.25 * Math.sin(i * 0.7 + 0.4) + 0.15 * Math.sin(i * 1.6 + Math.max(u, 0) * 0.8);
-          pts.push(f2(192 + i * (164 / 17)) + ',' + f2(144 - 36 * v));
-        }
-      }
-      A(spark, 'points', pts.join(' '));
-      S(spark, 'stroke', C.sky);
-      setLink(link, seg(u, 2.2, 2.5), R);
+      S(ln, 'points', n ? pt.join(' ') : '');
     };
   }
 
   /* =========================================================
-     흐름도 정의 (문구는 확정본 그대로)
+     단계·배치 정의
      ========================================================= */
   var STEPS = [
-    { no: '01', name: '현장', cap: '산업단지, 사업장 굴뚝, 도시 대기. 대기오염물질이 배출되고 이동하는 현장에서 연구가 시작됩니다.' },
-    { no: '02', name: '측정', cap: '측정 차량, 드론, 고정 측정 장비로 입자상·가스상 물질을 측정하고 시료를 채취합니다.', bundle: true },
-    { no: '03', name: '분석', cap: '채취한 시료와 측정 자료의 성분과 물리·화학적 특성을 분석합니다.' },
-    { no: '04', name: '추적', cap: '측정 자료와 기상 자료를 통합하고 공간 통계로 고농도 지역을 선별해 배출원을 추적합니다.' },
-    { no: '05', name: '활용', cap: '결과는 논문으로 발표하고, 관리기관이 활용할 수 있는 측정 플랫폼 기술로 개발합니다.' }
+    { no: '01', name: '현장', cap: '산업단지와 도시의 대기오염 현장에서 연구를 시작합니다.' },
+    { no: '02', name: '측정', cap: '측정 차량, 드론, 고정 측정 장비로 대기 중 입자와 가스를 측정하고 시료를 채취합니다.' },
+    { no: '03', name: '분석', cap: '채취한 시료의 성분과 물리·화학적 특성을 분석합니다.' },
+    { no: '04', name: '추적', cap: '측정 자료와 기상 자료를 함께 분석해 고농도 지역을 찾고 배출원을 추적합니다.' },
+    { no: '05', name: '활용', cap: '연구 결과를 논문으로 발표하고, 관리기관이 활용할 측정 플랫폼 기술로 개발합니다.' }
   ];
-  /* tz: 제목 글자 크기, minTx: 안쪽 칩·항목 중 가장 작은 글자 크기(없으면 제목) — 확대 배율 하한 계산용
-     ev: [노드 시각, 효과음, 인자] */
-  var NODES = [
-    { id: 's1', step: 0, x: 80, y: 470, w: 440, h: 470, title: '현장', tz: 30, minTx: 24, build: bSite, ev: [[0.9, 'ping', 0], [1.5, 'ping', 4], [2.1, 'ping', 7]] },
-    { id: 's2a', step: 1, x: 720, y: 300, w: 420, h: 200, title: '측정 차량 · 이동 측정', tz: 28, minTx: 28, build: bCar, ev: [[0, 'ping', 0]] },
-    { id: 's2b', step: 1, x: 720, y: 530, w: 420, h: 200, title: '드론 · 상공 시료 채취', tz: 28, minTx: 28, build: bDrone, ev: [[0, 'ping', 4]] },
-    { id: 's2c', step: 1, x: 720, y: 760, w: 420, h: 200, title: '고정 측정 · 연속 측정', tz: 28, minTx: 28, build: bFixed, ev: [[0, 'ping', 7]] },
-    { id: 's3a', step: 2, x: 1360, y: 300, w: 460, h: 330, title: '가스상 성분 분석', tz: 30, minTx: 21, build: bGas, ev: [[0.3, 'ping', 0]] },
-    { id: 's3b', step: 2, x: 1360, y: 660, w: 460, h: 330, title: '단일 입자 분석', tz: 30, minTx: 21, build: bParticle, ev: [[0.3, 'ping', 2], [0.9, 'ping', 4], [1.5, 'ping', 7]] },
-    { id: 's4', step: 3, x: 1980, y: 385, w: 500, h: 520, title: '배출원 추적', tz: 30, minTx: 23, build: bTrace, ev: [[0.3, 'ping', 0], [0.8, 'ping', 4], [2.3, 'ping', 7], [3.8, 'ping', 12]] },
-    { id: 's5a', step: 4, x: 2680, y: 330, w: 400, h: 300, title: '논문', tz: 30, minTx: 22, build: bPaper, href: 'publications.html#paper-voc', ev: [[0.3, 'ping', 0], [0.8, 'ping', 2], [1.3, 'ping', 4]] },
-    { id: 's5b', step: 4, x: 2680, y: 670, w: 400, h: 300, title: '측정 플랫폼', tz: 30, minTx: 22, build: bPlatform, href: 'platform.html', ev: [[2.2, 'ping', 7]] }
+  var ALL = STEPS.length;   /* 전체 보기를 가리키는 번호 */
+  var ALLCAP = { no: '', name: '전체 과정', cap: '현장 측정에서 성분 분석, 배출원 추적, 연구 결과의 활용까지 하나의 과정으로 이어집니다.' };
+  /* 어두워진 받침이 비쳐 보이지 않게 뒤에 까는 덩어리: [x, y, z, 폭, 깊이, 높이] */
+  var MASS = [
+    [[-2.3, -2.3, 0, 0.92, 0.86, 1.75], [-2.3, -1.26, 0, 0.92, 0.94, 2.3], [-2.3, -0.12, 0, 0.92, 0.8, 1.25], [-2.3, 0.88, 0, 0.92, 0.7, 1.6], [-0.4, -1.75, 0, 2.5, 1.2, 0.82]],
+    [[0.65, -1.75, 0, 1.25, 1.05, 1.02]],
+    [[-0.35, -2.42, 0, 2.77, 0.1, 1.5], [-2.42, -0.7, 0, 0.1, 3.05, 1.5], [-0.2, -1.77, 1.72, 2.4, 0.07, 1.28], [0, -2.0, 0.57, 1.2, 0.7, 0.62], [-0.1, -2.1, 0, 2.3, 0.85, 0.57]],
+    [[-2.15, 1.42, 0, 1, 0.72, 0.42]],
+    [[-1.35, -1.71, 0.5, 3.6, 0.16, 2.22]]
   ];
-  var J23 = [1250, 630];
-  var RET_LABEL = '관리 · 재측정', RET_Y = 1132, RET_X = 1590;
-  var WORLD = { x: 60, y: 280, w: 3040, h: 900 };
+  var BUILD = [bSite, bMeasure, bLab, bTrace, bUse];
+  /* 초점일 때 보이는 이름표. q: 받침 가운데 기준 자리(px), qt: 세로 화면의 자리, a·t: 정렬, at: 나타나는 시각 */
+  var TAGS = [
+    { k: 0, q: [345, -70], qt: [272, -270], n: '산업단지', a: 'start', at: 0.3 },
+    { k: 0, q: [-205, -235], n: '도시 대기', a: 'end', at: 0.9 },
+    { k: 1, q: [-165, -318], n: '드론', s: '상공 시료 채취', a: 'end', at: 0.3 },
+    { k: 1, q: [225, -240], n: '고정 측정소', s: '연속 측정', a: 'start', at: 0.9 },
+    { k: 1, q: [55, 180], n: '측정 차량', s: '이동 측정', a: 'start', at: 1.5 },
+    { k: 2, q: [205, -372], qt: [378, -395], n: '가스 성분 분석', a: 'start', t: 'end', at: 0.4 },
+    { k: 2, q: [40, 182], qt: [4, 182], n: '단일 입자 분석', s: '형광 현미경, 라만 분광, 전자현미경', a: 'start', at: 1.4 },
+    { k: 3, q: [-305, -165], n: '배출원', a: 'end', at: 3.6 },
+    { k: 3, q: [70, -235], n: '고농도 지역', s: '공간 통계로 선별', a: 'start', at: 1.9 },
+    { k: 3, q: [40, 130], n: '기상 자료', s: '풍향', a: 'start', at: 0.7 },
+    { k: 4, q: [-345, 132], n: '논문', a: 'start', at: 0.5 },
+    { k: 4, q: [130, -385], qt: [378, -350], n: '측정 플랫폼', a: 'start', t: 'end', at: 1.4 }
+  ];
+  /* 배치. at: 받침 자리(칸), z: 뒤에서 앞 순서, road: [축, 고정 좌표, 시작, 끝], name: 전체 보기 이름 자리(받침 가운데 기준 px) */
+  var LAY = {
+    wide: {
+      at: [[0, 0], [-3, -8.6], [5.6, -5.6], [2.6, -14.2], [11.2, -11.2]], z: [3, 1, 4, 2, 0],
+      road: [['y', -0.9, -2.5, -6.1], ['x', -7.8, -0.5, 3.1], ['y', 4.7, -8.1, -11.7], ['x', -13.4, 5.1, 8.7]],
+      name: [[-425, 262, 'start'], [-240, -140, 'end'], [-425, 262, 'start'], [-318, -140, 'end'], [-425, 262, 'start']]
+    },
+    tall: {
+      at: [[0, 0], [6.3, 0], [6.3, 6.3], [12.6, 6.3], [12.6, 12.6]], z: [0, 1, 2, 3, 4],
+      road: [['x', -1.6, 2.5, 3.8], ['y', 5.4, 2.5, 3.8], ['x', 7, 8.8, 10.1], ['y', 10.8, 8.8, 10.1]],
+      name: [[-425, 262, 'start'], [425, 262, 'end'], [-425, 262, 'start'], [425, 262, 'end'], [-425, 262, 'start']]
+    }
+  };
+  /* 초점 구도: 받침 가운데 기준 상자(px) */
+  var BOX = {
+    wide: [[-420, -385, 840, 640], [-430, -365, 860, 640], [-430, -425, 860, 690], [-430, -330, 860, 600], [-430, -435, 860, 700]],
+    tall: [[-400, -400, 800, 700], [-410, -400, 820, 740], [-410, -480, 820, 780], [-410, -350, 820, 680], [-410, -390, 820, 740]]
+  };
 
   /* 시간표(초) */
-  var OV = 2.0, STEP = 5.8, MOVE = 1.6, TRAVEL = 0.8, OUT = OV + STEP * 5, TOTAL = 34;
+  var OV = 1.8, STEP = 5.4, MOVE = 2.0, LEAD = 1.0, OUT = OV + STEP * 5, TOTAL = 32.4;
   var ST = [];
   for (var sk = 0; sk <= 5; sk++) ST.push(OV + STEP * sk);   /* ST[5] = OUT */
-  var RET = [OUT + 0.2, OUT + 2.7];           /* 순환선 빛 점 */
-  var RESET = [OUT + 2.2, OUT + 2.95];        /* 모든 노드가 처음 상태로 */
 
   var ICON_PAUSE = K.ICON_PAUSE, ICON_PLAY = K.ICON_PLAY, ICON_RESTART = K.ICON_RESTART;
-  var ICON_ALL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="6" height="5" rx="1.5"/><rect x="15" y="3.5" width="6" height="5" rx="1.5"/><rect x="15" y="15.5" width="6" height="5" rx="1.5"/><path d="M9 7.5h2.5a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 0 1.5 1.5H15M13 6h2"/></svg>';
+  var ICON_ALL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg>';
 
   /* 탭(좌표 포함) / 좌우 스와이프 */
   function gestures(target, onTap, onSwipe) {
@@ -637,19 +529,35 @@
 
   function now() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
 
+  /* 장면에만 쓰는 그라데이션 */
+  function moreDefs(D) {
+    D.sphere('sTree', '#5C8A5A'); D.sphere('sSkin', '#D9B89C');
+    var dn = { x2: 0, y2: 1 };
+    D.lin('body', [[0, '#2C5A8C'], [0.4, '#3C74AE'], [1, '#1B3A5C']]);
+    D.lin('coat', [[0, '#AEBECC'], [0.4, '#F1F5F9'], [1, '#8297AA']]);
+    D.lin('vGreen', [[0, '#4C7A2C'], [0.35, '#B9DD85'], [1, '#4C7A2C']]);
+    D.lin('vSky', [[0, '#3B7391'], [0.35, '#B4DEF3'], [1, '#3B7391']]);
+    D.lin('vAmber', [[0, '#93621C'], [0.35, '#F8CF8E'], [1, '#93621C']]);
+    D.lin('plateL', [[0, '#2C4A65'], [1, '#132536']], dn);
+    D.lin('plateR', [[0, '#1E374E'], [1, '#0D1B29']], dn);
+    D.lin('glass', [[0, '#2A4C69', 0.94], [1, '#132B40', 0.94]], dn);
+    D.lin('screen', [[0, '#14304A'], [1, '#0D2135']], dn);
+    D.lin('curve', [[0, P.sky, 0.62], [1, P.sky, 0.06]], dn);
+    D.rad('under', [[0, '#040B13', 0.85], [0.7, '#040B13', 0.5], [1, '#040B13', 0]]);
+    D.rad('vig', [[0, P.bg0, 0], [0.62, P.bg0, 0.05], [1, P.bg0, 0.86]], { r: '74%' });
+  }
+
   /* =========================================================
      무대
      ========================================================= */
-  var UID = 0;
   function Flow(root) {
-    var self = this, i, k;
-    UID++;
+    var self = this, i;
     this.root = root;
-    this.t = 0;
+    this.t = 0; this.m = 20;                  /* t: 시간표, m: 연기·바람처럼 계속 흐르는 시계 */
     this.mode = reduced ? 'still' : 'tour';   /* tour | overview | still */
     this.playing = false; this.userPaused = false; this.inView = false; this.debug = false;
-    this.raf = 0; this.last = 0; this.cur = -1; this.blend = null; this.lastCam = null;
-    this.still = { step: 0, shot: -1 };       /* still: shot -1 = 전체 보기 */
+    this.raf = 0; this.last = 0; this.cur = -1; this.blend = null; this.lastCam = null; this.lay = null;
+    this.still = ALL;                         /* still 에서 비추는 단계. ALL = 전체 보기 */
 
     var fb = root.querySelector('.fs-fallback');
     if (fb) fb.hidden = true;
@@ -675,11 +583,8 @@
     screen.setAttribute('role', 'group');
     screen.setAttribute('aria-roledescription', '모션 그래픽');
     screen.setAttribute('aria-label', reduced
-      ? '연구 흐름도. 위 단계 버튼이나 좌우 화살표 키로 단계를 넘겨 볼 수 있습니다.'
-      : '연구 흐름도 모션 그래픽. 스페이스 키나 탭으로 재생과 일시정지, 좌우 화살표 키나 옆으로 밀어 단계 이동.');
-    var route = document.createElement('span'); route.className = 'fs-route'; route.setAttribute('aria-hidden', 'true');
-    route.textContent = '현장 → 배출원';
-    screen.appendChild(route);
+      ? '연구 흐름도. 단계 버튼이나 좌우 화살표 키로 단계를 이동합니다.'
+      : '연구 흐름도 모션 그래픽. 스페이스 키로 재생하거나 일시정지하고, 좌우 화살표 키로 단계를 이동합니다.');
     frame.appendChild(top); frame.appendChild(screen);
     this.screen = screen;
 
@@ -706,85 +611,49 @@
     root.insertBefore(cap, ctrl);
     root.insertBefore(frame, cap);
 
-    /* ---- SVG ---- */
-    var svg = el('svg', { 'aria-hidden': 'true', focusable: 'false', preserveAspectRatio: 'xMidYMid meet' });
-    screen.insertBefore(svg, route);
-    this.svg = svg;
-    var defs = el('defs', {}, svg);
-    var gid = 'flg' + UID, pid2 = 'flp' + UID, fid = 'flf' + UID;
-    var lg = el('linearGradient', { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 }, defs);
-    el('stop', { offset: 0, 'stop-color': '#0C1420' }, lg);
-    el('stop', { offset: 1, 'stop-color': '#0F2337' }, lg);
-    this.pat = el('pattern', { id: pid2, width: 26, height: 26, patternUnits: 'userSpaceOnUse' }, defs);
-    el('circle', { cx: 13, cy: 13, r: 1.2, fill: '#22324A' }, this.pat);
-    var flt = el('filter', { id: fid, x: '-30%', y: '-30%', width: '160%', height: '160%' }, defs);
-    el('feGaussianBlur', { stdDeviation: 16 }, flt);
-    this.bg = el('rect', { x: 0, y: 0, fill: 'url(#' + gid + ')' }, svg);
-    this.grid = el('rect', { x: 0, y: 0, fill: 'url(#' + pid2 + ')' }, svg);
-    var cam = this.cam = el('g', {}, svg);
-
-    /* 바깥 빛(blur 한 곳): 활성 노드의 빛 사각형만 보이게 */
-    var glowG = el('g', { filter: 'url(#' + fid + ')' }, cam);
-    var edgeG = el('g', { fill: 'none' }, cam);
-    var dotG = el('g', {}, cam);
-    var nodeG = el('g', {}, cam);
-
-    /* ---- 노드 ---- */
-    this.nodes = [];
-    var stepIdx = [0, 0, 0, 0, 0];
-    for (i = 0; i < NODES.length; i++) {
-      var nd = NODES[i];
-      var ng = el('g', { transform: 'translate(' + nd.x + ',' + nd.y + ')' }, nodeG);
-      var card = NS(el('rect', { width: nd.w, height: nd.h, rx: 22, fill: C.card, stroke: C.line, 'stroke-width': 1 }, ng));
-      var small = nd.h <= 200;
-      var title = tx(ng, small ? 24 : 28, small ? 46 : 54, nd.title, nd.tz, C.sub, { w: 700, ls: '-0.6' });
-      var inner = el('g', {}, ng);
-      var glow = el('rect', { x: nd.x - 6, y: nd.y - 6, width: nd.w + 12, height: nd.h + 12, rx: 26, fill: 'none', stroke: C.lime, 'stroke-width': 10 }, glowG);
-      vis(glow, false);
-      this.nodes.push({ d: nd, g: ng, card: card, title: title, glow: glow, idx: stepIdx[nd.step]++, upd: nd.build(inner, UID) });
+    /* ---- 세계 ---- */
+    var svg = this.svg = el('svg', { 'aria-hidden': 'true', focusable: 'false', preserveAspectRatio: 'xMidYMid meet' });
+    screen.appendChild(svg);
+    var D = this.D = G.defs(svg);
+    moreDefs(D);
+    this.bg = el('rect', { fill: D.bg }, svg);
+    this.cam = el('g', {}, svg);
+    this.baseG = el('g', {}, this.cam);    /* 바닥 도시와 길: 배치가 바뀔 때 다시 그린다 */
+    this.dotG = el('g', {}, this.cam);
+    this.isleG = el('g', {}, this.cam);
+    this.isles = [];
+    for (i = 0; i < BUILD.length; i++) {
+      var wrap = el('g', {}, this.isleG), hull = '';
+      [[-2.5, -2.5, -0.42, 5, 5, 0.42]].concat(MASS[i]).forEach(function (b) {
+        var x = b[0], y = b[1], z = b[2], X = x + b[3], Y = y + b[4], Z = z + b[5];
+        hull += 'M' + G.pts(V, [[x, y, Z], [X, y, Z], [X, y, z], [X, Y, z], [x, Y, z], [x, Y, Z]]).replace(/ /g, 'L') + 'Z';
+      });
+      el('path', { d: hull, fill: '#0B1B2A' }, wrap);
+      var g = el('g', {}, wrap);
+      this.isles.push({ w: wrap, g: g, upd: BUILD[i](g, D) });
     }
+    this.dots = [];
+    for (i = 0; i < 24; i++) this.dots.push({ n: el('circle', { fill: D[['sGreen', 'sSky', 'sGreen'][i % 3]] }, this.dotG), r: i % 4, ph: Math.floor(i / 4) / 6 });
+    this.vig = el('rect', { fill: D.vig }, svg);
 
-    /* ---- 연결선 ---- */
-    function port(n, side) { return [side > 0 ? n.x + n.w : n.x, n.y + n.h / 2]; }
-    function curve(a, b) {
-      var d = Math.max(40, (b[0] - a[0]) * 0.5);
-      return 'M' + a[0] + ' ' + a[1] + 'C' + (a[0] + d) + ' ' + a[1] + ' ' + (b[0] - d) + ' ' + b[1] + ' ' + b[0] + ' ' + b[1];
-    }
-    var N = {};
-    for (i = 0; i < NODES.length; i++) N[NODES[i].id] = NODES[i];
-    var E = [];
-    ['s2a', 's2b', 's2c'].forEach(function (id) { E.push({ d: curve(port(N.s1, 1), port(N[id], -1)), step: 1, ph: [0, 1] }); });
-    ['s2a', 's2b', 's2c'].forEach(function (id) { E.push({ d: curve(port(N[id], 1), J23), step: 2, ph: [0, 0.5] }); });
-    ['s3a', 's3b'].forEach(function (id) { E.push({ d: curve(J23, port(N[id], -1)), step: 2, ph: [0.5, 1] }); });
-    ['s3a', 's3b'].forEach(function (id) { E.push({ d: curve(port(N[id], 1), port(N.s4, -1)), step: 3, ph: [0, 1] }); });
-    ['s5a', 's5b'].forEach(function (id) { E.push({ d: curve(port(N.s4, 1), port(N[id], -1)), step: 4, ph: [0, 1] }); });
-    /* 순환선: 측정 플랫폼 아래 → 아래쪽 긴 선 → 현장 아래 */
-    var rx0 = N.s5b.x + N.s5b.w / 2, ry0 = N.s5b.y + N.s5b.h, rx1 = N.s1.x + N.s1.w / 2, ry1 = N.s1.y + N.s1.h, RC = 44;
-    E.push({
-      d: 'M' + rx0 + ' ' + ry0 + 'V' + (RET_Y - RC) + 'Q' + rx0 + ' ' + RET_Y + ' ' + (rx0 - RC) + ' ' + RET_Y +
-        'H' + (rx1 + RC) + 'Q' + rx1 + ' ' + RET_Y + ' ' + rx1 + ' ' + (RET_Y - RC) + 'V' + ry1, step: 5, ph: [0, 1], ret: true
+    /* ---- 글자(화면 좌표) ---- */
+    var over = el('g', { 'paint-order': 'stroke', stroke: '#0B1A28', 'stroke-width': 5, 'stroke-linejoin': 'round', 'stroke-opacity': 0.72 }, svg);
+    this.tags = TAGS.map(function (d) {
+      var tg = el('g', {}, over);
+      return { d: d, g: tg, n: txt(tg, d.n, 18, P.text, 700, d.a), s: d.s ? txt(tg, d.s, 15, '#C6D4E1', 500, d.a) : null };
     });
-    this.edges = [];
-    for (i = 0; i < E.length; i++) {
-      var base = NS(el('path', { d: E[i].d, stroke: C.line, 'stroke-width': 1.4, 'stroke-dasharray': E[i].ret ? '6 6' : '' }, edgeG));
-      var lit = NS(el('path', { d: E[i].d, stroke: C.green, 'stroke-width': 2, pathLength: 1, 'stroke-dasharray': '1 1', 'stroke-dashoffset': 1 }, edgeG));
-      var dg = el('g', {}, dotG), dots = [];
-      for (k = 0; k < 4; k++) dots.push(el('circle', { r: 4, fill: k ? C.lime : '#F4FFE0' }, dg));
-      var halo = el('circle', { r: 12, fill: C.lime, opacity: 0.22 }, dg);
-      dg.insertBefore(halo, dg.firstChild);
-      vis(dg, false);
-      var len = 1, samp = [];
-      try { len = base.getTotalLength(); for (k = 0; k <= 80; k++) { var pt = base.getPointAtLength(len * k / 80); samp.push([pt.x, pt.y]); } }
-      catch (e) { samp = [[0, 0], [0, 0]]; }
-      this.edges.push({ e: E[i], base: base, lit: lit, dg: dg, dots: dots, halo: halo, samp: samp, len: len });
-    }
-    /* 합류점 */
-    this.junction = NS(el('circle', { cx: J23[0], cy: J23[1], r: 7, fill: C.deep, stroke: C.line, 'stroke-width': 1.4 }, edgeG));
-    /* 순환선 이름표 */
-    var rl = this.retLab = el('g', {}, edgeG);
-    this.retRect = NS(el('rect', { y: RET_Y - 23, height: 46, rx: 23, fill: C.deep, stroke: C.line, 'stroke-width': 1.2 }, rl));
-    this.retText = tx(rl, RET_X, RET_Y + 8.5, RET_LABEL, 24, C.sub, { w: 600, anchor: 'middle', ls: '-0.2' });
-    this.fitText();
+    this.names = STEPS.map(function (d) {
+      var ng = el('g', {}, over), t = txt(ng, '', 26, P.text, 800);
+      var a = el('tspan', { fill: P.green }, t), b2 = el('tspan', { dx: '0.32em' }, t);
+      a.textContent = d.no; b2.textContent = d.name;
+      return { g: ng, t: t };
+    });
+    this.heads = STEPS.map(function (d) {
+      var hg = el('g', {}, over), t = txt(hg, '', 30, P.text, 800);
+      var a = el('tspan', { fill: P.green }, t), b2 = el('tspan', { dx: '0.32em' }, t);
+      a.textContent = d.no; b2.textContent = d.name;
+      return { g: hg, t: t };
+    });
 
     /* ---- 조작 ---- */
     play.addEventListener('click', function () {
@@ -798,10 +667,8 @@
       self.render(); self.sync();
     });
     all.addEventListener('click', function () {
-      if (self.mode === 'overview' || (reduced && self.still.shot < 0)) {
-        if (reduced) return;
-        self.exitOverview(); self.userPaused = false; self.sync();
-      } else self.enterOverview();
+      if (self.mode === 'overview') { self.exitOverview(); self.userPaused = false; self.sync(); }
+      else self.enterOverview();
     });
     gestures(screen, function (cx, cy) { self.tap(cx, cy); }, function (dir) { self.swipe(dir); });
     root.addEventListener('keydown', function (e) {
@@ -814,11 +681,6 @@
         if (!reduced) play.click();
       }
     });
-    /* 마우스: 전체 보기에서 노드 위면 손가락 모양 */
-    screen.addEventListener('mousemove', function (e) {
-      var n = (self.mode === 'overview' || self.mode === 'still') ? self.nodeAt(e.clientX, e.clientY) : null;
-      screen.style.cursor = n ? 'pointer' : '';
-    });
 
     if ('IntersectionObserver' in window) {
       new IntersectionObserver(function (en) { self.inView = en[0].isIntersecting; self.sync(); }, { threshold: 0.3 }).observe(screen);
@@ -830,270 +692,250 @@
     if ('ResizeObserver' in window) {
       new ResizeObserver(function () { var w = self.W, h = self.H; self.layout(); if (w !== self.W || h !== self.H) self.render(); }).observe(screen);
     } else window.addEventListener('resize', function () { self.layout(); self.render(); });
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { self.fitText(); self.render(); });
 
     var m = /[?&]flow=([0-9.]+)/.exec(window.location.search);
-    if (m) { this.debug = true; this.mode = 'tour'; this.t = mod(parseFloat(m[1]) || 0, TOTAL); }
+    if (m) { this.debug = true; this.mode = 'tour'; this.t = mod(parseFloat(m[1]) || 0, TOTAL); this.m = 20 + this.t; }
     this.render();
     this.sync();
   }
 
-  Flow.prototype.fitText = function () {
-    for (var i = 0; i < ROWS.length; i++) ROWS[i].layout();
-    for (i = 0; i < LINKS.length; i++) LINKS[i].layout();
-    var w = 170;
-    try { var tw = this.retText.getComputedTextLength(); if (tw > 0) w = tw + 44; } catch (e) { /* 그대로 */ }
-    A(this.retRect, 'x', RET_X - w / 2); A(this.retRect, 'width', w);
+  /* ---------- 배치: 바닥과 길 ---------- */
+  Flow.prototype.place = function (name) {
+    if (this.lay === name) return;
+    this.lay = name;
+    var L = LAY[name], self = this, i, j, k, D = this.D, g = this.baseG;
+    this.pos = L.at.map(function (a) { return V.p(a[0], a[1], 0); });
+    for (i = 0; i < 5; i++) T(this.isles[i].w, this.pos[i][0], this.pos[i][1]);
+    L.z.map(function (z, n) { return [z, n]; }).sort(function (a, b) { return a[0] - b[0]; }).forEach(function (q) { self.isleG.appendChild(self.isles[q[1]].w); });
+    while (g.firstChild) g.removeChild(g.firstChild);
+
+    /* 바닥 도시: 받침과 길을 피해 낮은 건물을 채운다. 겹치지 않으므로 면 방향별로 한 덩어리로 합친다 */
+    var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    this.pos.forEach(function (p) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); });
+    var mx = name === 'wide' ? 1300 : 900, my = name === 'wide' ? 900 : 700, face = ['', '', ''], Z = -0.42, CELL = 1.55;
+    function add(n, q) { face[n] += 'M' + G.pts(V, q).replace(/ /g, 'L') + 'Z'; }
+    for (i = -26; i < 34; i++) for (j = -26; j < 34; j++) {
+      var bx = i * CELL, by = j * CELL, c = V.p(bx, by, 0), r1 = rnd(i * 13.7 + j * 3.1), r2 = rnd(i * 5.3 + j * 17.9);
+      if (c[0] < x0 - mx || c[0] > x1 + mx || c[1] < y0 - my || c[1] > y1 + my || r1 < 0.16) continue;
+      var ok = true;
+      for (k = 0; k < 5; k++) if (Math.max(Math.abs(bx + 0.5 - L.at[k][0]), Math.abs(by + 0.5 - L.at[k][1])) < 3.75) ok = false;
+      for (k = 0; k < 4; k++) {
+        var R = L.road[k], al = R[0] === 'x' ? bx + 0.5 : by + 0.5, cr = R[0] === 'x' ? by + 0.5 : bx + 0.5;
+        if (al > Math.min(R[2], R[3]) - 1 && al < Math.max(R[2], R[3]) + 1 && Math.abs(cr - R[1]) < 1.2) ok = false;
+      }
+      if (!ok) continue;
+      var w = 0.7 + r2 * 0.4, d = 0.7 + r1 * 0.4, t = Z + 0.06 + Math.pow(r2, 3) * 0.42;
+      add(0, [[bx, by + d, Z], [bx + w, by + d, Z], [bx + w, by + d, t], [bx, by + d, t]]);
+      add(1, [[bx + w, by, Z], [bx + w, by + d, Z], [bx + w, by + d, t], [bx + w, by, t]]);
+      add(2, [[bx, by, t], [bx + w, by, t], [bx + w, by + d, t], [bx, by + d, t]]);
+    }
+    el('path', { d: face[0], fill: '#112539' }, g); el('path', { d: face[1], fill: '#0C1C2C' }, g); el('path', { d: face[2], fill: '#162D45' }, g);
+
+    /* 길: 두께 있는 다리와 가운데 빛 띠 */
+    this.roads = L.road.map(function (R) {
+      var a = Math.min(R[2], R[3]), len = Math.abs(R[3] - R[2]), c0 = R[1];
+      function strip(w, attrs) { return R[0] === 'x' ? tile(g, V, a, c0 - w / 2, len, w, attrs) : tile(g, V, c0 - w / 2, a, w, len, attrs); }
+      if (R[0] === 'x') box(g, V, a, c0 - 0.3, -0.16, len, 0.6, 0.16, { top: '#2B4A66', left: '#1B3349', right: '#132536' });
+      else box(g, V, c0 - 0.3, a, -0.16, 0.6, len, 0.16, { top: '#2B4A66', left: '#1B3349', right: '#132536' });
+      strip(0.34, { fill: P.greenD, opacity: 0.34 }); strip(0.13, { fill: '#CFE8A6' });
+      return R[0] === 'x' ? [V.p(R[2], c0, 0.1), V.p(R[3], c0, 0.1)] : [V.p(c0, R[2], 0.1), V.p(c0, R[3], 0.1)];
+    });
   };
 
   /* ---------- 카메라 ---------- */
   Flow.prototype.layout = function () {
-    var W = this.screen.clientWidth, H = this.screen.clientHeight;
+    var W = this.screen.clientWidth, H = this.screen.clientHeight, i, k;
     if (W < 120 || H < 120) return;   /* 아직 배치 전(스타일 적용 전) */
     this.W = W; this.H = H;
-    A(this.svg, 'viewBox', '0 0 ' + W + ' ' + H);
-    A(this.bg, 'width', W); A(this.bg, 'height', H);
-    A(this.grid, 'width', W); A(this.grid, 'height', H);
-    var portrait = H > W * 1.05;
-    this.portrait = portrait;
-    var topR = portrait ? 30 : 58, botR = portrait ? 6 : 10;
-    this.pad = portrait ? 14 : 22;
-    this.smax = portrait ? 1.1 : 1.15;
-    this.U = { x: 0, y: topR, w: W, h: H - topR - botR };
-    this.ov = this.fit(WORLD);
-    this.ov.ov = true;
-    this.shots = []; this.split = []; this.arrive = []; this.shotOf = {};
-    for (var k = 0; k < STEPS.length; k++) {
-      var list = [], need = 0, j;
-      for (j = 0; j < NODES.length; j++) if (NODES[j].step === k) {
-        list.push(NODES[j]);
-        need = Math.max(need, 15 / NODES[j].tz, 12 / NODES[j].minTx);
-      }
-      var union = this.fit(boxOf(list));
-      var split = list.length > 1 && ((portrait && !STEPS[k].bundle) || union.s < need);
-      var shots = split ? list.map(function (n) { return this.fit(boxOf([n])); }, this) : [union];
-      var arr = [], slot = (STEP - MOVE) / shots.length;
-      for (j = 0; j < shots.length; j++) arr.push(ST[k] + MOVE + j * slot);
-      for (j = 0; j < list.length; j++) this.shotOf[list[j].id] = split ? j : 0;
-      this.shots.push(shots); this.split.push(split); this.arrive.push(arr);
+    this.svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    [this.bg, this.vig].forEach(function (r) { r.setAttribute('width', W); r.setAttribute('height', H); });
+    var tall = this.tall = H > W * 1.05, name = tall ? 'tall' : 'wide', small = this.small = W < 620;
+    this.place(name);
+
+    /* 전체 보기 구도: 다섯 받침과 이름을 모두 담는 상자 */
+    var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    this.pos.forEach(function (p) { x0 = Math.min(x0, p[0] - 440); x1 = Math.max(x1, p[0] + 440); y0 = Math.min(y0, p[1] - (tall ? 415 : 330)); y1 = Math.max(y1, p[1] + 300); });
+    this.U = tall ? { x: 0, y: 4, w: W, h: H - 8 } : { x: 0, y: small ? 44 : 50, w: W, h: H - (small ? 48 : 58) };
+    this.ov = this.fit({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, tall ? 4 : 14);
+    this.shots = [];
+    for (k = 0; k < STEPS.length; k++) {
+      var b = BOX[name][k];
+      this.shots.push(this.fit({ x: this.pos[k][0] + b[0], y: this.pos[k][1] + b[1], w: b[2], h: b[3] }, tall ? 2 : 8));
     }
+
+    /* 글자 크기 */
+    var fT = small ? 14 : clamp(W / 66, 15, 19), fS = small ? 13 : clamp(W / 80, 13, 16), fN = small ? 17 : clamp(W / 44, 19, 30), fH = small ? 21 : clamp(W / 36, 24, 36);
+    for (i = 0; i < this.tags.length; i++) {
+      var tg = this.tags[i];
+      var an = tall && tg.d.t ? tg.d.t : tg.d.a;
+      tg.n.setAttribute('font-size', f2(fT)); tg.n.setAttribute('text-anchor', an);
+      if (tg.s) { tg.s.setAttribute('text-anchor', an); tg.s.setAttribute('font-size', f2(fS)); tg.s.setAttribute('y', f2(fT * 1.3)); }
+    }
+    this.names.forEach(function (n, q) { n.t.setAttribute('font-size', f2(fN)); n.t.setAttribute('text-anchor', LAY[name].name[q][2]); });
+    this.heads.forEach(function (n) { n.t.setAttribute('font-size', f2(fH)); T(n.g, small ? 16 : 26, small ? 34 : 20 + fH); });
     this.buildTrack();
     this.buildCues();
   };
-  function boxOf(list) {
-    var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    for (var i = 0; i < list.length; i++) {
-      x0 = Math.min(x0, list[i].x); y0 = Math.min(y0, list[i].y);
-      x1 = Math.max(x1, list[i].x + list[i].w); y1 = Math.max(y1, list[i].y + list[i].h);
-    }
-    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  }
-  Flow.prototype.fit = function (b) {
-    var U = this.U, p = this.pad;
-    var s = Math.max(0.02, Math.min((U.w - 2 * p) / b.w, (U.h - 2 * p) / b.h, this.smax));
-    return { x: b.x + b.w / 2, y: b.y + b.h / 2, s: s, box: b };
+  Flow.prototype.fit = function (b, p) {
+    var U = this.U, s = Math.max(0.02, Math.min((U.w - 2 * p) / b.w, (U.h - 2 * p) / b.h));
+    return { x: b.x + b.w / 2, y: b.y + b.h / 2, s: s };
   };
-  Flow.prototype.visBox = function (c) {
-    var w = this.U.w / c.s, h = this.U.h / c.s;
-    return { x: c.x - w / 2, y: c.y - h / 2, w: w, h: h };
-  };
-  /* 두 화면 사이를 옮길 때: 가운데쯤에서 둘 다 보이도록 잠깐 물러나는 양(로그 배율) */
-  Flow.prototype.bumpOf = function (a, b, tight) {
-    var ba = tight && a.box ? a.box : this.visBox(a), bb = tight && b.box ? b.box : this.visBox(b);
-    var x0 = Math.min(ba.x, bb.x), y0 = Math.min(ba.y, bb.y);
-    var u = this.fit({ x: x0, y: y0, w: Math.max(ba.x + ba.w, bb.x + bb.w) - x0, h: Math.max(ba.y + ba.h, bb.y + bb.h) - y0 });
-    var mid = (Math.log(a.s) + Math.log(b.s)) / 2;
-    return clamp(mid - Math.log(u.s), 0, 1.2);
+  /* 먼 거리를 옮길 때 가운데에서 살짝 물러나는 양(로그 배율) */
+  Flow.prototype.bumpOf = function (a, b) {
+    var s = Math.min(a.s, b.s), d = Math.max(Math.abs(a.x - b.x) * s / this.U.w, Math.abs(a.y - b.y) * s / this.U.h);
+    return clamp(d * 0.42, 0, 0.42);
   };
   function moveCam(a, b, p, bump) {
-    var e = eio(p), ls = lerp(Math.log(a.s), Math.log(b.s), e) - bump * Math.pow(Math.sin(Math.PI * p), 2);
-    return { x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e), s: Math.exp(ls) };
+    var e = eio(clamp(p, 0, 1));
+    return { x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e), s: Math.exp(lerp(Math.log(a.s), Math.log(b.s), e) - bump * Math.pow(Math.sin(Math.PI * e), 2)) };
   }
   Flow.prototype.buildTrack = function () {
-    var tr = [], prev = this.ov, prevOv = true, k, j;
-    tr.push({ t0: 0, t1: ST[0], hold: this.ov, drift: 0 });
+    var tr = [{ t0: 0, t1: ST[0], hold: this.ov, drift: 0 }], prev = this.ov, k, DR = 0.035;
     for (k = 0; k < STEPS.length; k++) {
-      var sh = this.shots[k], arr = this.arrive[k];
-      tr.push({ t0: ST[k], t1: ST[k] + MOVE, a: prev, b: sh[0], bump: prevOv ? 0 : this.bumpOf(prev, sh[0], true) });
-      for (j = 0; j < sh.length; j++) {
-        var end = j < sh.length - 1 ? arr[j + 1] - 0.9 : ST[k + 1];
-        var drift = 0.02 * (end - arr[j]) / (STEP - MOVE);
-        tr.push({ t0: arr[j], t1: end, hold: sh[j], drift: drift });
-        prev = { x: sh[j].x, y: sh[j].y, s: sh[j].s * (1 + drift), box: sh[j].box };
-        if (j < sh.length - 1) tr.push({ t0: end, t1: arr[j + 1], a: prev, b: sh[j + 1], bump: this.bumpOf(prev, sh[j + 1], true) * 0.8 });
-      }
-      prevOv = false;
+      var sh = this.shots[k];
+      tr.push({ t0: ST[k], t1: ST[k] + MOVE, a: prev, b: sh, bump: k ? this.bumpOf(prev, sh) : 0 });
+      tr.push({ t0: ST[k] + MOVE, t1: ST[k + 1], hold: sh, drift: DR });
+      prev = { x: sh.x, y: sh.y, s: sh.s * (1 + DR) };
     }
-    tr.push({ t0: OUT, t1: OUT + 1.4, a: prev, b: this.ov, bump: 0 });
-    tr.push({ t0: OUT + 1.4, t1: TOTAL + 0.01, hold: this.ov, drift: 0 });
+    tr.push({ t0: OUT, t1: OUT + 2.2, a: prev, b: this.ov, bump: 0 });
+    tr.push({ t0: OUT + 2.2, t1: TOTAL + 0.01, hold: this.ov, drift: 0 });
     this.track = tr;
   };
   Flow.prototype.camAt = function (t) {
-    var tr = this.track;
-    for (var i = 0; i < tr.length; i++) {
-      var s = tr[i];
-      if (t >= s.t0 && t < s.t1) {
-        if (s.hold) return { x: s.hold.x, y: s.hold.y, s: s.hold.s * (1 + s.drift * seg(t, s.t0, s.t1)) };
-        return moveCam(s.a, s.b, seg(t, s.t0, s.t1), s.bump);
-      }
+    for (var i = 0; i < this.track.length; i++) {
+      var s = this.track[i];
+      if (t < s.t0 || t >= s.t1) continue;
+      var p = seg(t, s.t0, s.t1);
+      if (!s.hold) return moveCam(s.a, s.b, p, s.bump);
+      return { x: s.hold.x, y: s.hold.y, s: s.hold.s * (1 + s.drift * p * p * (3 - 2 * p)) };
     }
-    return { x: this.ov.x, y: this.ov.y, s: this.ov.s };
-  };
-  /* 노드 시각 */
-  Flow.prototype.nodeU = function (n, t) {
-    var k = n.d.step, l = t - ST[k];
-    if (l < 0) return -1;
-    if (this.split[k]) {
-      var a = this.arrive[k][this.shotOf[n.d.id]] - ST[k];
-      return (l - (a - 0.5)) * 1.4;
-    }
-    return l - TRAVEL - 0.3 * n.idx;
+    return this.ov;
   };
   /* 효과음 큐(전역 시각) */
   Flow.prototype.buildCues = function () {
-    var cues = [], k, i, j;
-    for (k = 0; k < STEPS.length; k++) {
-      cues.push([mod(ST[k] - 0.05, TOTAL), 'whoosh']);
-      cues.push([ST[k] + MOVE - 0.1, 'land']);
-    }
-    for (i = 0; i < this.nodes.length; i++) {
-      var n = this.nodes[i], ev = n.d.ev || [];
-      k = n.d.step;
-      for (j = 0; j < ev.length; j++) {
-        var at;
-        if (this.split[k]) at = ST[k] + this.arrive[k][this.shotOf[n.d.id]] - ST[k] - 0.5 + ev[j][0] / 1.4;
-        else at = ST[k] + TRAVEL + 0.3 * n.idx + ev[j][0];
-        cues.push([at, ev[j][1], ev[j][2]]);
-      }
-    }
-    cues.push([OUT + 0.1, 'whoosh']);
-    cues.push([RET[1] - 0.05, 'ping', 12]);
+    var cues = [], k;
+    for (k = 0; k < STEPS.length; k++) { cues.push([ST[k] + 0.2, 'whoosh']); cues.push([ST[k] + MOVE - 0.2, 'land']); }
+    var note = [0, 0, 0, 0, 0], N = [0, 4, 7, 12];
+    TAGS.slice().sort(function (a, b) { return a.at - b.at; }).forEach(function (d) { cues.push([ST[d.k] + LEAD + d.at, 'ping', N[note[d.k]++]]); });
+    cues.push([OUT + 0.2, 'whoosh']); cues.push([OUT + 2.1, 'ping', 12]);
     cues.sort(function (a, b) { return a[0] - b[0]; });
     this.cues = cues;
   };
 
   /* ---------- 그리기 ---------- */
   Flow.prototype.curStep = function (t) {
-    var c = 0;
-    for (var k = 0; k < STEPS.length; k++) if (t >= ST[k]) c = k;
-    return c;
+    if (t < ST[0] || t >= OUT + 0.6) return ALL;
+    return Math.min(4, Math.floor((t - OV) / STEP));
   };
   Flow.prototype.render = function () {
     if (!this.W) this.layout();
     if (!this.W) return;
-    var t = this.t, mode = this.mode, i, k;
+    var t = this.t, mode = this.mode, i, k, cam, L = LAY[this.lay];
     var full = mode !== 'tour';
-    var R = full ? 1 : 1 - seg(t, RESET[0], RESET[1]);
 
     /* 카메라 */
-    var cam;
-    if (mode === 'overview') cam = { x: this.ov.x, y: this.ov.y, s: this.ov.s };
-    else if (mode === 'still') {
-      var sp = this.still;
-      cam = sp.shot < 0 ? this.ov : this.shots[sp.step][sp.shot];
-      cam = { x: cam.x, y: cam.y, s: cam.s };
-    } else cam = this.camAt(t);
+    if (mode === 'overview') cam = this.ov;
+    else if (mode === 'still') cam = this.still === ALL ? this.ov : this.shots[this.still];
+    else cam = this.camAt(t);
+    var bp = 1;
     if (this.blend) {
-      var bp = (now() - this.blend.t0) / this.blend.dur;
-      if (bp >= 1) this.blend = null;
-      else cam = moveCam(this.blend.from, cam, bp, this.bumpOf(this.blend.from, cam) * 0.7);
+      bp = (now() - this.blend.t0) / this.blend.dur;
+      if (bp >= 1) { this.blend = null; bp = 1; }
+      else cam = moveCam(this.blend.from, cam, bp, this.bumpOf(this.blend.from, cam) * 0.6);
     }
     this.lastCam = cam;
-    var U = this.U;
-    T(this.cam, 'translate(' + f2(U.x + U.w / 2) + ' ' + f2(U.y + U.h / 2) + ') scale(' + cam.s.toFixed(4) + ') translate(' + f2(-cam.x) + ' ' + f2(-cam.y) + ')');
-    /* 점 격자: 카메라의 0.3 배로 따라 움직임(깊이감) */
-    var gx = mod(-cam.x * cam.s * 0.3, 26), gy = mod(-cam.y * cam.s * 0.3, 26);
-    A(this.pat, 'patternTransform', 'translate(' + f2(gx) + ' ' + f2(gy) + ')');
+    var U = this.U, ox = U.x + U.w / 2 - cam.x * cam.s, oy = U.y + U.h / 2 - cam.y * cam.s;
+    S(this.cam, 'transform', 'translate(' + f2(ox) + ' ' + f2(oy) + ') scale(' + cam.s.toFixed(4) + ')');
 
-    /* 노드 */
-    var cur = mode === 'still' ? this.still.step : this.curStep(t);
-    for (i = 0; i < this.nodes.length; i++) {
-      var n = this.nodes[i], st = n.d.step;
-      var u = full ? 99 : this.nodeU(n, t);
-      var act;
-      if (mode === 'still') act = this.still.shot >= 0 && st === this.still.step ? 1 : 0;
-      else if (full) act = 0;
-      else act = seg(t, ST[st] + 0.6, ST[st] + 1.2) * (1 - seg(t, ST[st + 1], ST[st + 1] + 0.5));
-      var tl = seg(u, -0.2, 0.3) * R;
-      S(n.title, 'fill', mix(C.sub, C.text, tl));
-      S(n.card, 'stroke', mix(C.line, C.lime, act));
-      S(n.card, 'stroke-width', act > 0.5 ? 1.6 : 1);
-      if (act > 0.01) { vis(n.glow, true); O(n.glow, act * (0.42 + 0.1 * Math.sin(t * 2.4))); }
-      else vis(n.glow, false);
-      n.upd(u, R);
+    /* 초점: 단계마다 0–1, ovw 는 전체 보기 정도 */
+    var act = [], sum = 0;
+    for (k = 0; k < 5; k++) {
+      if (mode === 'still') act.push(k === this.still ? 1 : 0);
+      else if (full) act.push(0);
+      else act.push(seg(t, ST[k] + 0.2, ST[k] + 1.3) * (1 - seg(t, ST[k + 1] + 0.5, ST[k + 1] + 1.6)));
+      sum += act[k];
+    }
+    var ovw = full ? (mode === 'still' && this.still !== ALL ? 0 : 1) : (t < ST[0] + 1 ? 1 - seg(t, ST[0], ST[0] + 0.9) : seg(t, OUT + 1.0, OUT + 2.0));
+    var wide = full ? ovw : Math.max(1 - seg(t, ST[0] + 0.3, ST[0] + 1.7), seg(t, OUT, OUT + 1.5));
+    if (this.blend) {   /* 직접 단계를 옮길 때 초점도 카메라와 함께 바뀐다 */
+      var e = eio(bp), F = this.blend;
+      for (k = 0; k < 5; k++) act[k] = lerp(F.act[k], act[k], e);
+      ovw = F.ovw > ovw ? lerp(F.ovw, ovw, Math.min(1, e * 2)) : lerp(F.ovw, ovw, Math.max(0, e * 2 - 1));
+      wide = lerp(F.wide, wide, e);
+    }
+    this.lastAct = { act: act, ovw: ovw, wide: wide };
+
+    /* 받침: 화면 밖이면 그리지 않는다 */
+    var reset = full ? 1 : 1 - seg(t, ST[0], ST[0] + 1.3), clock = this.m;
+    for (k = 0; k < 5; k++) {
+      var is = this.isles[k], px = ox + this.pos[k][0] * cam.s, py = oy + this.pos[k][1] * cam.s;
+      var seen = px > -470 * cam.s && px < this.W + 470 * cam.s && py > -330 * cam.s && py < this.H + 420 * cam.s;
+      vis(is.w, seen);
+      if (!seen) continue;
+      O(is.g, lerp(this.tall ? 0.36 : 0.42, 1, Math.max(act[k], wide)));
+      (function (u) {
+        is.upd({ u: u, m: clock, act: act[k], reset: reset, g: function (a, b) { return Math.max(reset, seg(u, a, b)); } });
+      })(full ? 99 : t - ST[k] - LEAD);
     }
 
-    /* 연결선과 빛 점 */
-    var dr = 4.5 / cam.s;
-    for (i = 0; i < this.edges.length; i++) {
-      var ed = this.edges[i], e = ed.e, p, dotP = -1;
-      if (full) p = 1;
-      else if (e.ret) { p = eio(seg(t, RET[0], RET[1])); dotP = t > RET[0] && t < RET[1] ? p : -1; }
-      else {
-        var ts = ST[e.step] + e.ph[0] * TRAVEL, te = ST[e.step] + e.ph[1] * TRAVEL;
-        p = t < ts ? 0 : eio(seg(t, ts, te));
-        if (t > ts && t < te) dotP = p;
-      }
-      A(ed.lit, 'stroke-dashoffset', 1 - p);
-      O(ed.lit, (e.ret ? 0.75 : 0.9) * R);
-      if (dotP >= 0) {
-        vis(ed.dg, true);
-        for (k = 0; k < ed.dots.length; k++) {
-          var q = dotP - k * (11 / cam.s) / ed.len;   /* 꼬리 간격: 화면에서 약 11px */
-          if (q < 0) { O(ed.dots[k], 0); continue; }
-          var pt = sampleAt(ed.samp, q);
-          A(ed.dots[k], 'cx', pt[0]); A(ed.dots[k], 'cy', pt[1]);
-          A(ed.dots[k], 'r', dr * (k ? 0.85 - k * 0.15 : 1));
-          O(ed.dots[k], k ? 0.7 - k * 0.18 : 1);
-          if (!k) { A(ed.halo, 'cx', pt[0]); A(ed.halo, 'cy', pt[1]); A(ed.halo, 'r', dr * 3); }
-        }
-      } else vis(ed.dg, false);
+    /* 길 위의 자료 입자 */
+    for (i = 0; i < this.dots.length; i++) {
+      var d = this.dots[i], rd = this.roads[d.r], a = mod(clock * (this.tall ? 0.5 : 0.24) + d.ph, 1);
+      S(d.n, 'cx', lerp(rd[0][0], rd[1][0], a)); S(d.n, 'cy', lerp(rd[0][1], rd[1][1], a));
+      S(d.n, 'r', this.tall ? 13 : 11);
+      O(d.n, Math.min(1, Math.sin(Math.PI * a) * 4) * (this.tall && i > 11 ? 0 : 1));
     }
-    var jl = full ? 1 : seg(t, ST[2] + 0.35, ST[2] + 0.45) * R;
-    S(this.junction, 'stroke', mix(C.line, C.green, jl));
-    var rp = full ? 1 : seg(t, RET[0], RET[0] + 0.4) * R;
-    S(this.retText, 'fill', mix(C.sub, C.text, rp));
-    S(this.retRect, 'stroke', mix(C.line, C.green, rp));
+
+    /* 글자 */
+    for (i = 0; i < this.tags.length; i++) {
+      var tg = this.tags[i], td = tg.d, u2 = full ? 99 : t - ST[td.k] - LEAD;
+      var o = clamp(act[td.k] * 2 - 1, 0, 1) * seg(u2, td.at, td.at + 0.5) * (full ? 1 : 1 - seg(t, ST[td.k + 1] - 0.1, ST[td.k + 1] + 0.4));
+      vis(tg.g, o > 0.01);
+      if (o <= 0.01) continue;
+      var q = this.tall && td.qt ? td.qt : td.q;
+      T(tg.g, ox + (this.pos[td.k][0] + q[0]) * cam.s, oy + (this.pos[td.k][1] + q[1]) * cam.s + 8 * (1 - eo(seg(u2, td.at, td.at + 0.6))));
+      O(tg.g, o);
+    }
+    for (k = 0; k < 5; k++) {
+      var nm = this.names[k], hd = this.heads[k];
+      vis(nm.g, ovw > 0.01); vis(hd.g, act[k] > 0.01);
+      if (ovw > 0.01) { T(nm.g, ox + (this.pos[k][0] + L.name[k][0]) * cam.s, oy + (this.pos[k][1] + L.name[k][1]) * cam.s); O(nm.g, ovw); }
+      O(hd.g, clamp(act[k] * 2 - 1, 0, 1) * (full ? 1 : 1 - seg(t, ST[k + 1], ST[k + 1] + 0.5)));
+    }
 
     /* 단계 표시줄 */
+    var cur = mode === 'still' ? this.still : mode === 'overview' ? ALL : this.curStep(t);
     for (k = 0; k < this.bars.length; k++) {
-      var bpg;
-      if (mode === 'still') bpg = k === cur && this.still.shot >= 0 ? 1 : 0;
-      else if (mode === 'overview') bpg = k < cur ? 1 : k === cur ? 1 : 0;
-      else bpg = k < cur ? 1 : k > cur ? 0 : seg(t, ST[k], ST[k + 1]);
-      if (mode === 'tour' && t < ST[0]) bpg = 0;
-      this.bars[k].style.transform = 'scaleX(' + f2(bpg) + ')';
+      var pg = full ? (k === cur ? 1 : 0) : t >= OUT ? 1 : seg(t, ST[k], ST[k + 1]);
+      this.bars[k].style.transform = 'scaleX(' + f2(pg) + ')';
     }
     if (cur !== this.cur) this.setCap(cur);
   };
-  function sampleAt(s, p) {
-    var f = clamp(p, 0, 1) * (s.length - 1), i = Math.floor(f), r = f - i, a = s[i], b = s[Math.min(i + 1, s.length - 1)];
-    return [lerp(a[0], b[0], r), lerp(a[1], b[1], r)];
-  }
 
   Flow.prototype.setCap = function (i) {
-    var self = this, first = this.cur < 0;
+    var self = this, first = this.cur < 0, c = STEPS[i] || ALLCAP;
     this.cur = i;
     for (var k = 0; k < this.stepBtns.length; k++) {
       if (k === i) this.stepBtns[k].setAttribute('aria-current', 'step');
       else this.stepBtns[k].removeAttribute('aria-current');
     }
     function put() {
-      self.capNo.textContent = STEPS[i].no;
-      self.capTitle.textContent = STEPS[i].name;
-      self.capSub.textContent = STEPS[i].cap;
+      self.capNo.textContent = c.no; self.capNo.hidden = !c.no;
+      self.capTitle.textContent = c.name;
+      self.capSub.textContent = c.cap;
       self.capEl.className = 'fs-cap';
     }
+    clearTimeout(this.capT);
     if (first || reduced) { put(); return; }
     this.capEl.className = 'fs-cap swap';
-    clearTimeout(this.capT);
     this.capT = setTimeout(put, 200);
   };
 
   /* ---------- 조작 ---------- */
   Flow.prototype.startBlend = function () {
     if (reduced || !this.lastCam) { this.blend = null; return; }
-    this.blend = { from: this.lastCam, t0: now(), dur: 950 };
+    var l = this.lastAct;
+    this.blend = { from: this.lastCam, act: l.act, ovw: l.ovw, wide: l.wide, t0: now(), dur: 1300 };
     this.kick();
   };
   /* 멈춘 상태에서도 카메라 전환이 끝날 때까지 그린다 */
@@ -1109,9 +951,9 @@
     this.kraf = requestAnimationFrame(loop);
   };
   Flow.prototype.enterOverview = function () {
-    if (reduced) { this.still.shot = -1; this.render(); this.syncAll(); return; }
+    if (reduced) { this.still = ALL; this.render(); this.syncAll(); return; }
     this.startBlend();
-    this.mode = 'overview';
+    this.mode = 'overview'; this.debug = false;
     this.render(); this.sync();
   };
   Flow.prototype.exitOverview = function () {
@@ -1120,77 +962,50 @@
     this.mode = 'tour';
   };
   Flow.prototype.go = function (k) {
-    k = (k + STEPS.length) % STEPS.length;
+    k = mod(k, STEPS.length);
     if (reduced) {
-      this.still = { step: k, shot: 0 };
+      this.still = k;
       this.render(); this.syncAll();
       if (this.snd) this.snd.sfx('whoosh');
       return;
     }
     this.startBlend();
     this.mode = 'tour'; this.debug = false; this.userPaused = false;
-    this.t = ST[k] + 1.0;
+    this.t = ST[k] + MOVE - 0.6;
     this.render(); this.sync();
   };
-  Flow.prototype.goNode = function (n) {
-    var k = n.d.step;
-    if (reduced) {
-      this.still = { step: k, shot: this.shotOf[n.d.id] };
-      this.render(); this.syncAll();
-      if (this.snd) this.snd.sfx('whoosh');
-      return;
-    }
-    this.go(k);
-  };
   Flow.prototype.swipe = function (dir) {
-    if (reduced) {
-      /* 움직임 줄이기: 비추는 화면(묶음이 나뉘면 노드 하나씩) 단위로 넘긴다 */
-      var flat = [], i, j;
-      for (i = 0; i < this.shots.length; i++) for (j = 0; j < this.shots[i].length; j++) flat.push([i, j]);
-      var at = -1;
-      for (i = 0; i < flat.length; i++) if (flat[i][0] === this.still.step && flat[i][1] === this.still.shot) at = i;
-      var nx = at < 0 ? (dir > 0 ? 0 : flat.length - 1) : (at + dir + flat.length) % flat.length;
-      this.still = { step: flat[nx][0], shot: flat[nx][1] };
-      this.render(); this.syncAll();
-      if (this.snd) this.snd.sfx('whoosh');
-      return;
-    }
-    var cur = this.mode === 'tour' ? this.curStep(this.t) : this.cur;
-    if (this.mode === 'tour' && this.t < ST[0] && dir > 0) cur = -1;
+    var cur = this.cur;
+    if (cur === ALL) cur = dir > 0 ? -1 : STEPS.length;
     this.go(cur + dir);
   };
-  Flow.prototype.nodeAt = function (cx, cy) {
-    var c = this.lastCam;
-    if (!c) return null;
-    var r = this.screen.getBoundingClientRect(), U = this.U;
-    var wx = (cx - r.left - (U.x + U.w / 2)) / c.s + c.x, wy = (cy - r.top - (U.y + U.h / 2)) / c.s + c.y, m = 8 / c.s;
-    for (var i = 0; i < this.nodes.length; i++) {
-      var d = this.nodes[i].d;
-      if (wx >= d.x - m && wx <= d.x + d.w + m && wy >= d.y - m && wy <= d.y + d.h + m) return this.nodes[i];
+  /* 누른 자리의 받침 */
+  Flow.prototype.isleAt = function (cx, cy) {
+    var c = this.lastCam, r = this.screen.getBoundingClientRect(), U = this.U, best = -1, bd = 1.25;
+    if (!c) return -1;
+    var wx = (cx - r.left - (U.x + U.w / 2)) / c.s + c.x, wy = (cy - r.top - (U.y + U.h / 2)) / c.s + c.y;
+    for (var i = 0; i < 5; i++) {
+      var d = Math.abs(wx - this.pos[i][0]) / 433 + Math.abs(wy + 40 - this.pos[i][1]) / 290;
+      if (d < bd) { bd = d; best = i; }
     }
-    return null;
+    return best;
   };
   Flow.prototype.tap = function (cx, cy) {
-    var n = this.nodeAt(cx, cy);
-    var focused5 = this.mode === 'tour' && this.curStep(this.t) === 4 && this.t >= ST[4] + MOVE && this.t < OUT;
-    if (this.mode === 'still' && reduced && this.still.shot >= 0 && this.still.step === 4) focused5 = true;
-    if (n && n.d.href && (this.mode === 'overview' || (this.mode === 'still' && this.still.shot < 0) || focused5)) {
-      window.location.href = n.d.href;
-      return;
-    }
-    if (this.mode === 'overview' || this.mode === 'still') {
-      if (n) this.goNode(n);
+    if (this.mode === 'overview' || (this.mode === 'still' && this.still === ALL)) {
+      var k = this.isleAt(cx, cy);
+      if (k >= 0) this.go(k);
       return;
     }
     if (!reduced) this.playBtn.click();
   };
   Flow.prototype.syncAll = function () {
-    var ov = this.mode === 'overview' || (this.mode === 'still' && this.still.shot < 0);
+    var ov = this.mode === 'overview' || (this.mode === 'still' && this.still === ALL);
     this.allBtn.setAttribute('aria-pressed', ov ? 'true' : 'false');
     this.root.classList.toggle('fs-ov', ov);
   };
+  /* 전체 보기에서도 연기와 바람은 계속 흐른다(시간표만 멈춘다) */
   Flow.prototype.sync = function () {
-    var want = !reduced && !this.debug && !this.userPaused && this.mode === 'tour' && this.inView && !document.hidden;
+    var want = !reduced && !this.debug && !this.userPaused && this.inView && !document.hidden, tour = this.mode === 'tour';
     if (want && !this.playing) {
       var self = this;
       this.playing = true; this.last = 0;
@@ -1202,22 +1017,23 @@
       this.raf = 0;
       if (this.blend) this.kick();
     }
-    var showPause = this.mode === 'tour' && (this.playing || (!this.userPaused && !this.debug && !this.inView));
+    var showPause = tour && (this.playing || (!this.userPaused && !this.debug && !this.inView));
     this.playBtn.innerHTML = showPause ? ICON_PAUSE : ICON_PLAY;
     this.playBtn.setAttribute('aria-label', showPause ? '일시정지' : '재생');
-    this.root.classList.toggle('fs-held', this.mode === 'tour' && this.userPaused && !this.debug);
+    this.root.classList.toggle('fs-held', tour && this.userPaused && !this.debug);
     this.syncAll();
-    if (this.snd) this.snd.active(this.playing);
+    if (this.snd) this.snd.active(this.playing && tour);
   };
   Flow.prototype.tick = function (ts) {
     if (!this.playing) return;
-    var self = this;
-    var dt = this.last ? Math.min(ts - this.last, 60) / 1000 : 0;
+    var self = this, dt = this.last ? Math.min(ts - this.last, 60) / 1000 : 0;
     this.last = ts;
-    var prev = this.t;
-    this.t += dt;
-    if (this.t >= TOTAL) this.t -= TOTAL;
-    if (this.snd && dt > 0) this.snd.cues(prev, this.t, this.cues, TOTAL);
+    this.m += dt;
+    if (this.mode === 'tour') {
+      var prev = this.t;
+      this.t = mod(prev + dt, TOTAL);
+      if (this.snd && dt > 0) this.snd.cues(prev, this.t, this.cues, TOTAL);
+    }
     this.render();
     this.raf = requestAnimationFrame(function (t2) { self.tick(t2); });
   };
@@ -1227,9 +1043,12 @@
   try { flow = new Flow(ROOT); } catch (err) { if (window.console) console.error(err); }
   window.__flow = {
     stage: flow, total: TOTAL, starts: ST,
-    seek: function (t) { if (!flow) return; flow.blend = null; flow.debug = true; flow.mode = 'tour'; flow.t = mod(t, TOTAL); flow.render(); flow.sync(); },
-    focus: function (n) { this.seek(ST[clamp(Math.round(n), 1, 5) - 1] + STEP - 0.25); },
-    overview: function () { if (!flow) return; flow.blend = null; flow.debug = true; flow.mode = reduced ? 'still' : 'overview'; flow.still.shot = -1; flow.render(); flow.sync(); },
+    seek: function (t) { if (!flow) return; flow.blend = null; flow.debug = true; flow.mode = 'tour'; flow.t = mod(t, TOTAL); flow.m = 20 + flow.t; flow.render(); flow.sync(); },
+    focus: function (n) {
+      n = clamp(Math.round(n), 1, 5);
+      if (reduced) flow.go(n - 1); else this.seek(ST[n - 1] + STEP - 0.1);
+    },
+    overview: function () { if (!flow) return; flow.blend = null; flow.debug = true; flow.mode = reduced ? 'still' : 'overview'; flow.still = ALL; flow.render(); flow.sync(); },
     cam: function () { return flow && flow.lastCam; }
   };
 })();

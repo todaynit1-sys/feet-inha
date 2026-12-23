@@ -1,5 +1,5 @@
-/* FEET Lab — 논문 모션 플레이어 v2 (논문마다 장면 수가 달라도 된다)
-   assets/motion.js 의 도우미(window.FEETMotionKit)를 그대로 쓴다. motion.js 다음에 불러올 것.
+/* FEET Lab — 논문 모션 플레이어 v3 (입체 장면. 논문마다 장면 수가 달라도 된다)
+   scene-kit.js(FEETScene) → motion.js(FEETMotionKit) 다음에 불러올 것.
    소리: assets/motion-audio.js(있으면). 장면마다 sfx 큐 목록.
    마크업: <div class="pm-player" data-papers-motion> … (publications.html), 탭 id = paper-<key>
    논문: voc(5장면), bc(4장면), amp(4장면)
@@ -7,129 +7,106 @@
 (function () {
   'use strict';
 
-  var K = window.FEETMotionKit;
+  var K = window.FEETMotionKit, S = window.FEETScene;
   var root = document.querySelector('[data-papers-motion]');
-  if (!K || !root) return;
+  if (!K || !S || !root) return;
 
   var el = K.el, A = K.A, O = K.O, T = K.T, vis = K.vis, seg = K.seg, eo = K.eo, eio = K.eio,
-    back = K.back, rnd = K.rnd, f2 = K.f2, lerp = K.lerp, mod = K.mod, clamp = K.clamp;
-  var reduced = K.reduced, DISP = K.DISP, BODY = K.BODY;
+    rnd = K.rnd, f2 = K.f2, lerp = K.lerp, mod = K.mod, clamp = K.clamp;
+  var reduced = K.reduced, P = S.P, mix = S.mix;
 
-  var W = 1200, H = 900, CX = 600, CY = 450;
-  var P = {
-    bg: '#0B1A2B', bg2: '#0F2337', ink: '#DCE7F2', mute: '#9FB4CA', dim: '#56718D', line: '#B8CCE0',
-    hair: '#2B4866', fill: '#17324D', core: '#05080C', ember: '#F2A33A', red: '#E5533C',
-    teal: '#4FC3D9', green: '#6BA03A', ray: '#F3E7D3'
-  };
-  var MIN_STILL = 0.95; /* 장면 끝에서 이만큼 앞 = 완성 정지 화면 */
+  /* 그림은 1200×900 좌표로 그린다. 휴대폰은 세로 무대(1000×1200)에 장면마다 m: [배율, x, y] 로 옮겨 놓고 글자 자리만 따로 잡는다 */
+  var MOB = false;
+  try { MOB = window.matchMedia('(max-width: 767px)').matches; } catch (e) { MOB = false; }
+  var W = 1200, H = 900, CX = 600, CY = 450, TAU = Math.PI * 2;
+  var SW = MOB ? 1000 : W, SH = MOB ? 1200 : H, MZ = MOB ? [0.95, -70, 172] : [1, 0, 0]; /* MZ = 확대가 끝까지 들어갔을 때의 자리 */
+  function pick2(wide, tall) { return MOB ? tall : wide; }
+  var TEAL = '#63C7DC', SOFT = '#D3DEE8';
+  var D; /* 그라데이션 모음: 플레이어가 svg 를 만든 뒤 채운다 */
+  var ZOUT = 1.0; /* 장면 끝 확대에 걸리는 시간 */
+  var MIN_STILL = ZOUT + 0.05; /* 장면 끝에서 이만큼 앞 = 완성 정지 화면 */
 
   /* ---------- 작은 도우미 ---------- */
-  /* 카메라 층 안의 선 두께: 확대해도 굵어지지 않게 (CSS .pm-w1 … 가 var(--zs) 로 나눔) */
-  function w(n) { return 'pm-w' + n; }
   function txt(parent, x, y, s, size, o) {
     o = o || {};
+    if (MOB && size < 60) size = Math.max(38, size);
     var n = el('text', {
-      x: x, y: y, 'font-size': size, fill: o.fill || P.ink,
-      'font-family': o.disp ? DISP : BODY, 'font-weight': o.w || 700,
-      'text-anchor': o.anchor || 'start'
+      x: x, y: y, 'font-size': size, fill: o.fill || P.text, 'font-family': S.FONT,
+      'font-weight': o.w || 600, 'text-anchor': o.anchor || 'start', 'letter-spacing': o.ls || '-0.02em'
     }, parent);
-    if (o.ls) n.setAttribute('letter-spacing', o.ls);
     n.textContent = s;
     return n;
   }
-  function fade(g, l, a, b, dy) {
-    var e = eo(seg(l, a, b));
+  /* 큰 숫자: 살짝 올라오며 나타난다 */
+  function big(parent, x, y, size, o) {
+    o = o || {};
+    var t = txt(parent, x, y, '', size, { fill: o.fill, anchor: o.anchor, w: 700, ls: '-0.03em' });
+    return { t: t, set: function (p, s) { var e = eo(p); O(t, e); T(t, 'translate(0,' + f2(22 * (1 - e)) + ')'); if (s != null) t.textContent = s; } };
+  }
+  function show(g, l, a, dur, dy) {
+    var e = eo(seg(l, a, a + (dur || 0.6)));
     O(g, e);
-    if (dy) T(g, 'translate(0,' + f2(dy * (1 - e)) + ')');
+    if (dy !== 0) T(g, 'translate(0,' + f2((dy || 14) * (1 - e)) + ')');
     return e;
   }
   function comma(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function smooth(p) { return p * p * (3 - 2 * p); }
   /* 카메라 상태 → 화면 좌표 */
-  function scr(cam, x, y) { return [cam.sx + (cam.dx || 0) + (x - cam.fx) * cam.s, cam.sy + (y - cam.fy) * cam.s]; }
+  function scr(cam, x, y) { var m = cam.m; return [m[1] + m[0] * (cam.sx + (x - cam.fx) * cam.s) + (cam.dx || 0), m[2] + m[0] * (cam.sy + (y - cam.fy) * cam.s)]; }
+  function grp(parent) { return el('g', {}, parent); }
+  function rect(parent, x, y, w, h, fill, o) { var n = el('rect', { x: f2(x), y: f2(y), width: f2(w), height: f2(h), fill: fill }, parent); if (o != null) O(n, o); return n; }
+  function circ(parent, x, y, r, fill) { return el('circle', { cx: f2(x), cy: f2(y), r: f2(r), fill: fill }, parent); }
+  function ell(parent, x, y, rx, ry, fill) { return el('ellipse', { cx: f2(x), cy: f2(y), rx: f2(rx), ry: f2(ry), fill: fill }, parent); }
+  /* 물체를 가리키는 얇은 지시선 */
+  function lead(parent) { return el('path', { fill: 'none', stroke: SOFT, 'stroke-width': 2, opacity: 0.75 }, parent); }
 
-  /* 큰 숫자: 마스크 뒤에서 밀려 올라온다 */
-  function BigNum(ctx, parent, x, y, size, o) {
-    o = o || {};
-    var id = ctx.id('n');
-    var cp = el('clipPath', { id: id, clipPathUnits: 'userSpaceOnUse' }, ctx.defs);
-    el('rect', { x: 0, y: f2(y - size * 0.86), width: W, height: f2(size * 1.0) }, cp);
-    var g = el('g', { 'clip-path': 'url(#' + id + ')' }, parent);
-    var inner = el('g', {}, g);
-    var t = txt(inner, x, y, o.init || '', size, { disp: true, fill: o.fill || P.ink, anchor: o.anchor, ls: '-0.03em' });
-    return {
-      g: g, t: t,
-      set: function (p, s) {
-        T(inner, 'translate(0,' + f2((1 - eo(clamp(p, 0, 1))) * size * 0.95) + ')');
-        O(inner, p > 0 ? 1 : 0);
-        if (s != null) t.textContent = s;
-      }
-    };
-  }
-
-  /* 먼지 입자 (배경 층) */
-  function dust(parent, n, seed, o) {
-    o = o || {};
-    var list = [], g = el('g', { fill: o.fill || '#3A5A7A' }, parent);
-    for (var k = 0; k < n; k++) {
-      list.push({
-        n: el('circle', { r: f2((o.r0 || 1.4) + rnd(seed + k * 3) * (o.r1 || 2.4)) }, g),
-        x: rnd(seed + k * 7) * (W + 200) - 100, y: rnd(seed + k * 11) * H,
-        vx: (o.vx || 10) * (0.5 + rnd(seed + k * 13)), ph: rnd(seed + k * 17) * 6.28,
-        a: (o.a || 0.5) * (0.4 + 0.6 * rnd(seed + k * 19))
-      });
-    }
+  /* 초점이 흐린 먼지 몇 알 (배경 층) */
+  function motes(parent, n, seed, op) {
+    var list = [], g = el('g', { opacity: op || 0.32 }, parent);
+    for (var k = 0; k < n; k++) list.push({
+      n: el('circle', { r: f2(14 + rnd(seed + k * 3) * 34), fill: 'url(#pmsoft)' }, g),
+      x: rnd(seed + k * 7) * (W + 200), y: rnd(seed + k * 11) * H, v: 5 + rnd(seed + k * 13) * 9, ph: rnd(seed + k * 17) * 6.28
+    });
     return function (l) {
       for (var q = 0; q < list.length; q++) {
         var d = list[q];
-        A(d.n, 'cx', mod(d.x + l * d.vx, W + 200) - 100);
-        A(d.n, 'cy', d.y + Math.sin(l * 0.7 + d.ph) * 8);
-        O(d.n, d.a * (0.6 + 0.4 * Math.sin(l * 1.3 + d.ph)));
+        T(d.n, 'translate(' + f2(mod(d.x + l * d.v, W + 200) - 100) + ',' + f2(d.y + Math.sin(l * 0.5 + d.ph) * 10) + ')');
       }
     };
   }
 
-  /* 그을음 덩어리(블랙카본 핵): 작은 원이 뭉친 모양 */
-  function soot(parent, r, seed) {
-    var g = el('g', {}, parent);
-    var n = 7;
-    for (var k = 0; k < n; k++) {
-      var a = k / n * 6.283 + rnd(seed + k) * 0.7, d = k === 0 ? 0 : r * (0.38 + rnd(seed + k * 5) * 0.22);
-      el('circle', {
-        cx: f2(Math.cos(a) * d), cy: f2(Math.sin(a) * d), r: f2(r * (0.42 + rnd(seed + k * 9) * 0.16)),
-        fill: P.core, stroke: '#3B4A5C', 'class': w(1)
-      }, g);
+  /* 이 파일에서만 쓰는 그라데이션 */
+  function moreDefs() {
+    var k;
+    el('stop', { offset: 0, 'stop-color': '#BFD4E6', 'stop-opacity': 0.34 }, el('radialGradient', { id: 'pmsoft' }, D.node));
+    el('stop', { offset: 1, 'stop-color': '#BFD4E6', 'stop-opacity': 0 }, D.node.lastChild);
+    D.sphere('sTeal', TEAL);
+    D.sphere('sTree', '#4E7F55');
+    D.sphere('sMoon', '#D9DFE2');
+    D.rad('shade', [[0, '#030910', 0.62], [0.6, '#030910', 0.34], [1, '#030910', 0]]);
+    /* 유리구슬: 가운데는 비치고 가장자리는 밝다 */
+    D.rad('glass', [[0, '#A9D2EC', 0.05], [0.62, '#A9D2EC', 0.1], [0.86, '#B9DDF3', 0.26], [0.97, '#E4F4FF', 0.62], [1, '#E4F4FF', 0.3]]);
+    D.rad('glassWarm', [[0, P.amber, 0.34], [0.6, P.amber, 0.2], [0.9, '#FFD79A', 0.44], [1, '#FFE6BD', 0.6]]);
+    D.rad('spec', [[0, '#ffffff', 0.95], [0.5, '#ffffff', 0.4], [1, '#ffffff', 0]]);
+    D.rad('hot', [[0, '#FFC46B', 0.85], [0.4, P.amber, 0.42], [1, P.amber, 0]]);
+    D.lin('beamIn', [[0, '#FFF3D6', 0], [0.5, '#FFF3D6', 0.4], [0.88, '#FFF3D6', 0.8], [1, '#FFF3D6', 0]]);
+    D.lin('beamThru', [[0, '#FFF3D6', 0], [0.5, '#FFF3D6', 0.35], [1, '#FFF3D6', 0.55]]);
+    D.lin('beamOut', [[0, '#FFF3D6', 0.55], [1, '#FFF3D6', 0]]);
+    D.lin('beamDown', [[0, '#FFF3D6', 0], [0.4, '#FFF3D6', 0.4], [0.88, '#FFF3D6', 0.8], [1, '#FFF3D6', 0]], { x2: 0, y2: 1 });
+    D.lin('beamDownThru', [[0, '#FFF3D6', 0], [0.4, '#FFF3D6', 0.35], [1, '#FFF3D6', 0.55]], { x2: 0, y2: 1 });
+    D.lin('beamDownOut', [[0, '#FFF3D6', 0.55], [1, '#FFF3D6', 0]], { x2: 0, y2: 1 });
+    /* 농도 커튼: 위 가장자리가 밝고 아래로 비친다 */
+    D.curtain = [];
+    for (k = 0; k < 12; k++) {
+      var c = S.heat(k / 11);
+      D.lin('cur' + k, [[0, mix(c, '#ffffff', 0.35), 0.95], [0.1, c, 0.8], [1, c, 0.2]], { x2: 0, y2: 1 });
+      D.curtain.push(D['cur' + k]);
     }
-    return g;
+    D.lin('scale', [[0, S.heat(0)], [0.5, S.heat(0.5)], [1, S.heat(1)]]);
   }
 
-  /* 도시 스카이라인 */
-  function skyline(parent, seed, base, hMin, hMax, fill, stroke, windows) {
-    var g = el('g', {}, parent), x = -120, k = 0, wins = [];
-    while (x < W + 120) {
-      var bw = 46 + rnd(seed + k) * 70, bh = hMin + rnd(seed + k * 3) * (hMax - hMin);
-      el('rect', { x: f2(x), y: f2(base - bh), width: f2(bw), height: f2(bh + 200), fill: fill, stroke: stroke || 'none', 'class': stroke ? w(1) : '' }, g);
-      if (windows) {
-        for (var wy = base - bh + 22; wy < base - 16; wy += 34) {
-          for (var wx = x + 12; wx < x + bw - 16; wx += 22) {
-            if (rnd(wx * 0.37 + wy * 0.11 + seed) > 0.72) {
-              wins.push({ n: el('rect', { x: f2(wx), y: f2(wy), width: 8, height: 12, fill: '#4A6585' }, g), ph: rnd(wx + wy) * 30 });
-            }
-          }
-        }
-      }
-      x += bw + 6 + rnd(seed + k * 7) * 18;
-      k++;
-    }
-    return function (l, lit) {
-      for (var q = 0; q < wins.length; q++) {
-        var on = 0.35 + 0.65 * (Math.sin(l * 0.6 + wins[q].ph) > -0.6 ? 1 : 0);
-        O(wins[q].n, on * (lit == null ? 0.6 : lit));
-      }
-    };
-  }
-
-  /* 불규칙한 조각(미세플라스틱) 모양: 단위 좌표 */
-  var FRAG = [[-1, -0.35], [-0.55, -0.92], [0.18, -0.78], [0.72, -0.95], [1, -0.2], [0.62, 0.42], [0.85, 0.86], [0.05, 0.74], [-0.6, 0.95], [-0.88, 0.3]];
+  /* 음영이 있는 불규칙 조각: 비스듬한 옆면과 윗면 */
+  var FRAG = [[-1, -0.35], [-0.55, -0.92], [0.18, -0.78], [0.72, -0.95], [1, -0.2], [0.68, 0.42], [0.8, 0.8], [0.05, 0.74], [-0.6, 0.92], [-0.88, 0.3]];
   function fragD(s, rot) {
     var c = Math.cos(rot || 0), sn = Math.sin(rot || 0), d = '';
     for (var k = 0; k < FRAG.length; k++) {
@@ -138,1194 +115,972 @@
     }
     return d + 'Z';
   }
+  function frag(parent, s, rot, c) {
+    var g = grp(parent), cs = Math.cos(rot), sn = Math.sin(rot), o = [], q = [], n = FRAG.length, k;
+    for (k = 0; k < n; k++) {
+      var x = FRAG[k][0] * s, y = FRAG[k][1] * s, X = x * cs - y * sn, Y = x * sn + y * cs;
+      o.push([X, Y]);
+      q.push([X * 0.6 - s * 0.07, Y * 0.6 - s * 0.1]);
+    }
+    el('path', { d: fragD(s * 1.01, rot), fill: mix(c, '#07121d', 0.45) }, g);
+    function P2(a) { return f2(a[0]) + ' ' + f2(a[1]); }
+    for (k = 0; k < n; k++) {
+      var a = o[k], b = o[(k + 1) % n], e = q[(k + 1) % n], f = q[k];
+      var nx = b[1] - a[1], ny = a[0] - b[0], m = Math.sqrt(nx * nx + ny * ny) || 1, li = (nx * -0.5 + ny * -0.86) / m;
+      el('path', { d: 'M' + P2(a) + 'L' + P2(b) + 'L' + P2(e) + 'L' + P2(f) + 'Z', fill: li > 0 ? mix(c, '#ffffff', 0.12 + li * 0.42) : mix(c, '#07121d', 0.2 - li * 0.5) }, g);
+    }
+    var d1 = '', d2 = '';
+    for (k = 0; k < n; k++) d1 += (k ? 'L' : 'M') + P2(q[k]);
+    el('path', { d: d1 + 'Z', fill: mix(c, '#ffffff', 0.18) }, g);
+    for (k = 0; k < 5; k++) d2 += (k ? 'L' : 'M') + P2(q[k]);
+    el('path', { d: d2 + 'Z', fill: '#ffffff', opacity: 0.16 }, g);
+    return g;
+  }
+  /* 섬유: 어두운 몸통, 본색, 가는 반사광 */
+  function fiber(parent, s, w, c, bend) {
+    var g = grp(parent), d = 'M' + f2(-s) + ' ' + f2(s * 0.2) + 'C' + f2(-s * 0.4) + ' ' + f2(-s * bend) + ' ' + f2(s * 0.3) + ' ' + f2(s * bend) + ' ' + f2(s) + ' ' + f2(-s * 0.15);
+    [[mix(c, '#07121d', 0.5), 1, 0], [c, 0.7, -0.1], [mix(c, '#ffffff', 0.6), 0.2, -0.22]].forEach(function (a) {
+      el('path', { d: d, fill: 'none', stroke: a[0], 'stroke-width': f2(w * a[1]), 'stroke-linecap': 'round', transform: 'translate(0,' + f2(w * a[2]) + ')' }, g);
+    });
+    return g;
+  }
 
   /* =========================================================
-     논문 1 — 블랙카본
+     논문 — VOC 배출원 추적 (Atmospheric Environment 369, 121807)
+     화면의 지도·막대는 개념도: 단지 모양·경로·농도·막대 높이는 실제 측정값이 아니다.
      ========================================================= */
-  var BC1 = { x: 600, y: 470, R: 170, r: 58 };
-  var BC2 = { x0: 616, y0: 196, p: 56, r: 20, fr: 4, fc: 2 }; /* 확대 시작 칸 */
-  var BC3 = { lx: 300, rx: 900, y: 235, R: 112 };
-  var BC4 = { x: 720, y: 400, R: 250 };
-  var MATCH_R = 300; /* 매치컷 순간 화면 속 원의 반지름 */
-
-  function bcModel(L, hud, ctx) {
-    var k;
-    var dB = dust(L.back, 46, 3);
-    var dF = dust(L.front, 7, 41, { r0: 4, r1: 6, a: 0.18, vx: 26, fill: '#56718D' });
-
-    var guide = el('circle', { cx: BC1.x, cy: BC1.y, r: 236, fill: 'none', stroke: P.hair, 'class': w(1), 'stroke-dasharray': '4 10' }, L.mid);
-    /* 빛줄기 */
-    var rays = [], rayG = el('g', { 'stroke-linecap': 'round' }, L.mid);
-    for (k = 0; k < 9; k++) {
-      var dy = (k - 4) * 36, y = BC1.y + dy;
-      var hit = Math.abs(dy) < 46;
-      var xin = BC1.x - Math.sqrt(BC1.R * BC1.R - dy * dy);
-      var xout = BC1.x + Math.sqrt(BC1.R * BC1.R - dy * dy);
-      var xcore = BC1.x - Math.sqrt(Math.max(BC1.r * BC1.r - dy * dy, 0)) + 4;
-      var preB = el('line', { x1: -60, y1: y, x2: -60, y2: y, stroke: P.ray, 'class': w(1), opacity: 0.22 }, rayG);
-      var pre = el('line', { x1: -60, y1: y, x2: -60, y2: y, stroke: P.ray, 'class': w(2), 'stroke-dasharray': '110 330' }, rayG);
-      var postB = hit ? null : el('line', { x1: xout, y1: y, x2: xout, y2: y, stroke: P.ray, 'class': w(1), opacity: 0.12 }, rayG);
-      var post = hit ? null : el('line', { x1: xout, y1: y, x2: xout, y2: y, stroke: P.ray, 'class': w(2), 'stroke-dasharray': '110 330' }, rayG);
-      var flash = hit ? el('circle', { cx: f2(xcore), cy: y, r: 6, fill: P.ember }, L.mid) : null;
-      rays.push({ pre: pre, preB: preB, post: post, postB: postB, flash: flash, end: hit ? xcore : xin, xout: xout, hit: hit, d: k * 0.05, off: rnd(k * 31) * 440 });
+  var VS = 31, VV = S.view(600, 158, VS), VB = 5.4, VR = 2.2, VE = 0.7;
+  /* 측정 경로(도로 중심선)와 개념상의 고농도 구간 세 곳 */
+  var VROUTE = [[7.2, 21.6], [7.2, 7.2], [14.8, 7.2], [14.8, 14.8], [21.6, 14.8]];
+  var VHOT = [[7.2, 17.4], [9.6, 7.2], [18.3, 14.8]];
+  var VSAMP = K.samplePoly(VROUTE, 400);
+  var VSEG = 88;
+  function vConc(x, y) {
+    var v = 0.1 + 0.05 * Math.sin(x * 1.7 + y * 0.9) + 0.03 * Math.cos(y * 2.3);
+    for (var k = 0; k < 3; k++) {
+      var dx = x - VHOT[k][0], dy = y - VHOT[k][1];
+      v += (k === 1 ? 0.88 : 0.8) * Math.exp(-(dx * dx + dy * dy) / 3.4);
     }
-    /* 입자 */
-    var glow = el('circle', { cx: BC1.x, cy: BC1.y, r: 72, fill: P.ember, filter: 'url(#' + ctx.glowId + ')' }, L.mid);
-    el('circle', { cx: BC1.x, cy: BC1.y, r: BC1.R, fill: 'rgba(184,204,224,.06)', stroke: P.line, 'class': w(2) }, L.mid);
-    el('circle', { cx: BC1.x, cy: BC1.y, r: BC1.R - 18, fill: 'none', stroke: P.line, 'class': w(1), opacity: 0.25 }, L.mid);
-    el('path', { d: 'M' + (BC1.x - 120) + ' ' + (BC1.y - 70) + 'A140 140 0 0 1 ' + (BC1.x - 40) + ' ' + (BC1.y - 136), fill: 'none', stroke: P.ink, 'class': w(2), opacity: 0.4, 'stroke-linecap': 'round' }, L.mid);
-    var coreWrap = el('g', { transform: 'translate(' + BC1.x + ',' + BC1.y + ')' }, L.mid);
-    var core = soot(coreWrap, BC1.r, 5);
-
-    /* HUD */
-    var tag = el('g', {}, hud);
-    txt(tag, 64, 104, '기후 모델의 가정', 38, { fill: P.mute, w: 600 });
-    var lab = el('g', {}, hud);
-    var leader = el('polyline', { fill: 'none', stroke: P.ember, 'stroke-width': 2 }, lab);
-    var ldot = el('circle', { r: 6, fill: P.ember }, lab);
-    txt(lab, 1136, 252, '핵 1개', 64, { anchor: 'end', w: 800 });
-    var labU = el('line', { x1: 960, y1: 276, x2: 1136, y2: 276, stroke: P.ember, 'stroke-width': 3 }, lab);
-
-    return function (l, cam, d) {
-      var q, e, a;
-      dB(l); dF(l);
-      T(guide, 'rotate(' + f2(l * 8) + ' ' + BC1.x + ' ' + BC1.y + ')');
-      T(core, 'rotate(' + f2(l * 9) + ')');
-      for (q = 0; q < rays.length; q++) {
-        var r = rays[q];
-        e = eio(seg(l, 0.5 + r.d, 1.5 + r.d));
-        A(r.pre, 'x2', lerp(-60, r.end, e)); A(r.preB, 'x2', lerp(-60, r.end, e));
-        A(r.pre, 'stroke-dashoffset', -l * 300 - r.off);
-        O(r.pre, r.hit ? 0.95 : 0.6);
-        if (r.post) {
-          var e2 = eio(seg(l, 1.3 + r.d, 2.1 + r.d));
-          A(r.post, 'x2', lerp(r.xout, W + 60, e2)); A(r.postB, 'x2', lerp(r.xout, W + 60, e2));
-          A(r.post, 'stroke-dashoffset', -l * 300 - r.off);
-          O(r.post, 0.3 * (e2 > 0 ? 1 : 0));
+    return clamp(v, 0, 1);
+  }
+  /* 건물 배치: 뒤쪽은 낮고 앞쪽이 높아야 도로가 가려지지 않는다. [종류, x, y, 폭, 깊이, 높이, 굴뚝] */
+  var VT = [
+    [['b', 0.4, 0.4, 2.1, 1.9, 0.5], ['b', 2.9, 0.4, 2.1, 1.9, 0.42], ['p', 0.4, 2.8, 2.1, 2.2, 0.6], ['p', 2.9, 2.8, 2.1, 2.2, 0.85, 2.5]],
+    [['t', 0.9, 0.9, 0.36, 0.6], ['t', 2.1, 0.9, 0.36, 0.6], ['t', 3.3, 0.9, 0.36, 0.6], ['t', 4.5, 0.9, 0.36, 0.6], ['b', 0.4, 1.7, 1.5, 3.3, 0.55], ['p', 2.3, 1.7, 2.7, 1.5, 0.62], ['b', 2.3, 3.6, 2.7, 1.4, 1.1]],
+    [['b', 0.4, 0.4, 1.35, 4.6, 0.5], ['b', 2.05, 0.4, 1.35, 4.6, 0.55], ['p', 3.7, 0.4, 1.35, 2.2, 0.45], ['b', 3.7, 3.0, 1.35, 2.0, 1.5]]
+  ];
+  (function () {
+    var t = [];
+    for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) t.push([(i * 2 + j) % 3 === 1 ? 'p' : 'b', 0.38 + i * 1.6, 0.38 + j * 1.6, 1.36, 1.36, 0.4 + (i + j) * 0.14 + rnd(i * 5 + j) * 0.16, i === 2 && j === 1 ? 2 : 0]);
+    VT.push(t);
+  })();
+  var TONES = [
+    { top: '#5F84A5', left: '#3B5C7A', right: '#223F5A' }, { top: '#8199AD', left: '#526E86', right: '#30495F' },
+    { top: '#4F7391', left: '#345470', right: '#1F3A53' }, { top: '#9AA9B2', left: '#667A89', right: '#3D5263' }
+  ];
+  /* 창문은 한 면에 path 하나로 묶는다 */
+  function winRow(g, V, x, y, z, w, d, face, n, wh, color, op) {
+    var len = face === 'L' ? w : d, st = len / n, m = st * 0.24, s = '';
+    for (var i = 0; i < n; i++) {
+      var a = i * st + m, b = (i + 1) * st - m;
+      var q = face === 'L' ? [[x + a, y + d, z], [x + b, y + d, z], [x + b, y + d, z + wh], [x + a, y + d, z + wh]] : [[x + w, y + a, z], [x + w, y + b, z], [x + w, y + b, z + wh], [x + w, y + a, z + wh]];
+      s += 'M' + q.map(function (r) { var p = V.p(r[0], r[1], r[2]); return f2(p[0]) + ' ' + f2(p[1]); }).join('L') + 'Z';
+    }
+    return el('path', { d: s, fill: color, opacity: op }, g);
+  }
+  function building(g, V, b, x, y, seed) {
+    var c = TONES[Math.floor(rnd(seed) * 4)], w = b[3], d = b[4], h = b[5], lit = rnd(seed + 3) > 0.45;
+    if (b[0] === 't') { S.cyl(g, V, D, x, y, 0, b[3], b[4], { fill: D.metal, top: '#C4D1DC' }); return; }
+    if (b[0] === 'p') {
+      S.plant(g, V, D, x, y, w, d, h, { c: c, win: false, teeth: w > 2 ? 3 : 2, stack: b[6] || 0, stackR: 0.13 });
+    } else {
+      S.box(g, V, x, y, 0, w, d, h, c);
+      S.tile(g, V, x + 0.09, y + 0.09, w - 0.18, d - 0.18, { fill: mix(c.top, '#0A1826', 0.12) }, h);
+      S.box(g, V, x + w * 0.2, y + d * 0.24, h, Math.min(w, d) * 0.3, Math.min(w, d) * 0.3, 0.14, TONES[3]);
+      if (d > 3) S.box(g, V, x + w * 0.3, y + d * 0.68, h, 0.4, 0.4, 0.12, TONES[1]);
+      if (b[6]) S.cyl(g, V, D, x + w * 0.7, y + d * 0.3, h, 0.12, b[6] - h, { hole: true });
+    }
+    var rows = h > 0.95 ? 2 : 1, r;
+    for (r = 0; r < rows; r++) {
+      var z = h * (rows === 2 ? 0.2 + r * 0.38 : 0.36), wh = rows === 2 ? h * 0.2 : h * 0.3;
+      winRow(g, V, x, y, z, w, d, 'L', Math.max(2, Math.round(w * 1.8)), wh, lit ? P.lit : '#0E2132', lit ? 0.8 : 0.6);
+      winRow(g, V, x, y, z, w, d, 'R', Math.max(2, Math.round(d * 1.8)), wh, lit && r === 0 ? P.lit : '#0E2132', lit && r === 0 ? 0.5 : 0.6);
+    }
+  }
+  function tree(g, V, x, y, s) {
+    var p = V.p(x, y, 0), r = V.s * 0.17 * (s || 1);
+    ell(g, p[0] + r * 0.3, p[1], r, r * 0.45, '#071320');
+    circ(g, p[0], p[1] - r * 0.7, r * 0.95, D.sTree); circ(g, p[0] - r * 0.1, p[1] - r * 1.55, r * 0.66, D.sTree);
+  }
+  function kind(i, j) { return (3 + i * 3 + j * 5 + i * j) % 4; }
+  function parkSize(n) { return n * (VB + VR) - VR + VE * 2; }
+  /* 산업단지 한 덩이(n×n 구역). o.curtain: 농도 커튼, o.van: 측정 차량 */
+  function park(L, o) {
+    var g = grp(L.mid), V = o.V || VV, n = o.n || 3, VN = parkSize(n), i, j, k, items = [], pt = VB + VR;
+    var c = V.p(VN / 2, VN / 2, -0.9);
+    ell(g, c[0], c[1] + 40, 640, 330, D.shade);
+    S.box(g, V, 0, 0, -0.75, VN, VN, 0.75, { top: '#172E44', left: '#0F2133', right: '#0A1928' });
+    for (i = 0; i < n; i++) for (j = 0; j < n; j++) S.tile(g, V, VE + i * pt, VE + j * pt, VB, VB, { fill: '#27455F' });
+    /* 차선 */
+    var d = '';
+    function dash(x0, y0, x1, y1) { var a = V.p(x0, y0), b = V.p(x1, y1); d += 'M' + f2(a[0]) + ' ' + f2(a[1]) + 'L' + f2(b[0]) + ' ' + f2(b[1]); }
+    for (i = 1; i < n; i++) { var r = VE + i * pt - VR / 2; for (k = 0.5; k < VN - 0.6; k += 1.1) { dash(r, k, r, k + 0.5); dash(k, r, k + 0.5, r); } }
+    el('path', { d: d, stroke: '#5B7690', 'stroke-width': 1.6, opacity: 0.75 }, g);
+    var pools = grp(g);
+    for (i = 0; i < n; i++) for (j = 0; j < n; j++) (function (i, j) {
+      VT[kind(i, j)].forEach(function (b, q) {
+        var x = VE + i * pt + b[1], y = VE + j * pt + b[2], tk = b[0] === 't';
+        items.push({ d: x + y + (tk ? 0 : (b[3] + b[4]) / 2), f: function (gg) { building(gg, V, b, x, y, i * 31 + j * 17 + q * 7 + 1); } });
+      });
+      [[0.14, 1.4], [0.14, 3.9], [5.26, 2.5], [2.6, 5.26], [5.26, 5.26]].forEach(function (a, q) {
+        if (rnd(i * 9 + j * 4 + q) < 0.35) return;
+        var x = VE + i * pt + a[0], y = VE + j * pt + a[1];
+        items.push({ d: x + y, f: function (gg) { tree(gg, V, x, y, 0.9 + rnd(q + i) * 0.4); } });
+      });
+    })(i, j);
+    /* 농도 커튼 조각 */
+    var cur = [];
+    if (o.curtain) for (k = 0; k < VSEG; k++) (function (k) {
+      var a = K.polyAt(VSAMP, k / VSEG), b = K.polyAt(VSAMP, (k + 1) / VSEG), va = vConc(a[0], a[1]), vb = vConc(b[0], b[1]);
+      var s = { u: k / VSEG, a: a, b: b, va: va, vb: vb, h: -1, n: null }, near = 9;
+      VHOT.forEach(function (h) { near = Math.min(near, Math.sqrt(Math.pow(h[0] - a[0], 2) + Math.pow(h[1] - a[1], 2))); });
+      s.hot = near < 2.6;
+      cur.push(s);
+      items.push({ d: (a[0] + a[1] + b[0] + b[1]) / 2, f: function (gg) { s.n = el('polygon', { fill: D.curtain[Math.round((va + vb) / 2 * 11)] }, gg); } });
+    })(k);
+    items.sort(function (a, b) { return a.d - b.d; });
+    var world = grp(g);
+    items.forEach(function (it) { it.n = grp(world); it.f(it.n); });
+    function curH(v) { return 0.3 + 3.5 * v; }
+    var van = null;
+    if (o.van) {
+      van = { g: grp(world), dirs: {}, now: '', at: -1 };
+      ['x+', 'y+', 'y-'].forEach(function (q) { van.dirs[q] = S.van(van.g, S.view(0, 0, VS * 1.85), q).g; });
+    }
+    return {
+      g: g, pools: pools,
+      /* 커튼 높이: grow(조각) → 0–1 */
+      curtain: function (grow) {
+        for (var q = 0; q < cur.length; q++) {
+          var s = cur[q], h = grow(s);
+          if (Math.abs(h - s.h) < 0.002) continue;
+          s.h = h;
+          vis(s.n, h > 0.01);
+          s.n.setAttribute('points', S.pts(V, [[s.a[0], s.a[1], curH(s.va) * h], [s.b[0], s.b[1], curH(s.vb) * h], [s.b[0], s.b[1], 0], [s.a[0], s.a[1], 0]]));
         }
-        if (r.flash) {
-          a = mod(l * 1.6 + q * 0.3, 1);
-          A(r.flash, 'r', 4 + 8 * a);
-          O(r.flash, e >= 1 ? (1 - a) * 0.9 : 0);
-        }
+      },
+      /* 차량을 경로의 p(0–1) 자리에. 앞뒤 순서도 맞춘다 */
+      drive: function (p) {
+        var a = K.polyAt(VSAMP, p), q = V.p(a[0], a[1], 0), i2 = 0, dep = a[0] + a[1] + 0.9;
+        var dir = Math.abs(Math.cos(a[2])) > 0.5 ? 'x+' : Math.sin(a[2]) > 0 ? 'y+' : 'y-';
+        if (dir !== van.now) { van.now = dir; for (var z in van.dirs) vis(van.dirs[z], z === dir); }
+        while (i2 < items.length && items[i2].d < dep) i2++;
+        if (i2 !== van.at) { van.at = i2; world.insertBefore(van.g, i2 < items.length ? items[i2].n : null); }
+        T(van.g, 'translate(' + f2(q[0]) + ',' + f2(q[1]) + ')');
+        return q;
       }
-      var absorb = seg(l, 1.4, 2.2);
-      O(glow, (0.42 + 0.18 * Math.sin(l * 3)) * absorb);
-      fade(tag, l, 0.2, 0.8, 14);
-      /* 라벨: 핵을 가리키는 선 */
-      var cp = scr(cam, BC1.x + 34, BC1.y - 34);
-      e = eo(seg(l, 1.8, 2.5));
-      var hideE = 1 - seg(l, d - 0.85, d - 0.6);
-      A(leader, 'points', f2(cp[0]) + ',' + f2(cp[1]) + ' ' + f2(lerp(cp[0], 900, e)) + ',' + f2(lerp(cp[1], 276, e)) + ' ' + f2(lerp(cp[0], 960, e)) + ',' + f2(lerp(cp[1], 276, e)));
-      A(ldot, 'cx', cp[0]); A(ldot, 'cy', cp[1]);
-      O(lab, seg(l, 1.8, 2.0) * hideE);
-      A(labU, 'x2', lerp(960, 1136, eo(seg(l, 2.2, 2.8))));
-      O(tag, eo(seg(l, 0.2, 0.8)) * hideE);
+    };
+  }
+  /* 굴뚝과 지붕에서 피어오르는 옅은 연기 */
+  function plumes(parent, src, n, o) {
+    var g = grp(parent), list = [];
+    src.forEach(function (s, i) { for (var q = 0; q < n; q++) list.push({ n: S.puff(g, D, s[2]), x: s[0], y: s[1], ph: q / n + rnd(i * 3) * 0.4, sp: o.sp * (0.85 + rnd(i * 7) * 0.3) }); });
+    return function (l, amt) {
+      O(g, amt);
+      for (var q = 0; q < list.length; q++) {
+        var p = list[q], a = mod(l * p.sp + p.ph, 1);
+        T(p.n, 'translate(' + f2(p.x + o.dx * a * a + Math.sin(a * 5 + q) * 4) + ',' + f2(p.y - o.dy * a) + ')');
+        A(p.n, 'r', o.r0 + a * o.r1);
+        O(p.n, Math.min(1, a * 8) * (1 - a) * o.a);
+      }
+    };
+  }
+  function parkSmoke(L, V, n) {
+    var src = [], pt = VB + VR;
+    for (var i = 0; i < n; i++) for (var j = 0; j < n; j++) VT[kind(i, j)].forEach(function (b) {
+      if (!b[6]) return;
+      var x = VE + i * pt + b[1], y = VE + j * pt + b[2], pl = b[0] === 'p', p = V.p(x + b[3] * (pl ? 0.16 : 0.7), y + b[4] * (pl ? 0.2 : 0.3), b[6]);
+      src.push([p[0], p[1], false]);
+    });
+    return plumes(L.front, src, 5, { sp: 0.2, dx: 80, dy: 95, r0: 4, r1: 30, a: 0.62 });
+  }
+
+  /* 1. 시설이 밀집한 산업단지 */
+  function vcPark(L, hud) {
+    var V = S.view(600, 158, VS * 22.2 / parkSize(4));
+    park(L, { n: 4, V: V });
+    var smoke = parkSmoke(L, V, 4);
+    var num = big(hud, pick2(56, 48), pick2(156, 176), 116, {});
+    var lab = grp(hud); txt(lab, pick2(62, 54), pick2(222, 246), '중소 제조시설', 38, { fill: P.sub });
+    var ar = grp(hud);
+    txt(ar, pick2(1140, 950), pick2(812, 1098), '15.4 km²', pick2(68, 76), { anchor: 'end', w: 700, ls: '-0.03em' });
+    txt(ar, pick2(1140, 950), pick2(860, 1154), '산업단지 면적', 34, { anchor: 'end', fill: P.sub });
+    return function (l) {
+      smoke(l, 1);
+      num.set(seg(l, 0.9, 1.5), '약 ' + comma(Math.round(9000 * (0.6 + 0.4 * eo(seg(l, 1.0, 2.5))) / 100) * 100) + '곳');
+      show(lab, l, 1.3); show(ar, l, 2.4);
+    };
+  }
+  /* 2. 차량 이동 측정 */
+  function vDrive(l) { return smooth(seg(l, 0.35, 4.7)) * 0.995; }
+  function vcDrive(L, hud) {
+    var pk = park(L, { curtain: true, van: true });
+    var num = big(hud, pick2(56, 48), pick2(156, 176), 116, {});
+    var lab = grp(hud); txt(lab, pick2(62, 54), pick2(216, 240), '4초마다 농도 측정', 38, { fill: P.sub });
+    var leg = el('g', {}, el('g', { transform: pick2('', 'translate(-8,276)') }, hud));
+    el('rect', { x: 62, y: 806, width: 260, height: 14, rx: 7, fill: D.scale }, leg);
+    txt(leg, 62, 862, '낮음', 32, { fill: P.sub }); txt(leg, 322, 862, '높음', 32, { anchor: 'end', fill: P.sub });
+    txt(leg, 62, 784, 'VOC 농도', 34, {});
+    return function (l) {
+      var p = vDrive(l);
+      pk.drive(p);
+      pk.curtain(function (s) { return eo(clamp((p - s.u - 0.05) * 11, 0, 1)); });
+      num.set(seg(l, 0.2, 0.8), '약 ' + Math.round(80 * clamp(p / 0.995, 0, 1)) + ' km');
+      show(lab, l, 0.7); show(leg, l, 1.0);
+    };
+  }
+  /* 3. 공간 통계 분석으로 우선 조사 지역 선정 */
+  function vcHot(L, hud, ctx) {
+    var pk = park(L, { curtain: true }), k;
+    /* 바닥에 고이는 빛 */
+    var pool = VHOT.map(function (h) { var p = VV.p(h[0], h[1], 0); return [ell(pk.pools, p[0], p[1], 210, 121, D.poolAmber), ell(pk.pools, p[0], p[1], 120, 69, D.poolAmber)]; });
+    /* 나머지 어둡게: 세 곳만 부드럽게 뚫린 덮개 */
+    var mid = ctx.id('m'), m = el('mask', { id: mid, maskUnits: 'userSpaceOnUse', x: -400, y: -400, width: 2000, height: 1700 }, ctx.defs);
+    rect(m, -400, -400, 2000, 1700, '#fff');
+    var hid = ctx.id('h'), rg = el('radialGradient', { id: hid }, ctx.defs);
+    [[0, 1], [0.5, 0.92], [1, 0]].forEach(function (a) { el('stop', { offset: a[0], 'stop-color': '#000', 'stop-opacity': a[1] }, rg); });
+    VHOT.forEach(function (h) { var p = VV.p(h[0], h[1], 1.2); ell(m, p[0], p[1], 150, 150, 'url(#' + hid + ')'); });
+    var dark = el('rect', { x: -400, y: -400, width: 2000, height: 1700, fill: '#071320', mask: 'url(#' + mid + ')' }, L.mid);
+    var tag = grp(hud);
+    txt(tag, pick2(60, 52), pick2(104, 116), '공간 통계 분석', 50, { w: 700 });
+    txt(tag, pick2(62, 54), pick2(156, 172), '95% 신뢰수준', 36, { fill: P.sub });
+    /* 이름표: 물체 위 z 만큼 떠 있는 자리에서 [dx, dy] 만큼 */
+    var LP = [[-52, -78, 'middle'], [pick2(170, 126), -66, 'start'], [118, 44, 'start']], labs = [];
+    for (k = 0; k < 3; k++) {
+      var g = grp(hud);
+      labs.push({ g: g, ln: lead(g), t: txt(g, 0, 0, '우선 조사 지역 ' + (k + 1), 36, { w: 700, anchor: LP[k][2] }), p: VV.p(VHOT[k][0], VHOT[k][1], k === 2 ? 2.6 : 3.6) });
+    }
+    return function (l, cam, d) {
+      var fall = eio(seg(l, 0.7, 2.0));
+      pk.curtain(function (s) { return s.hot ? 1 : 1 - fall; });
+      O(dark, 0.72 * eio(seg(l, 0.9, 2.2)));
+      var hide = 1 - seg(l, d - ZOUT, d - ZOUT + 0.35);
+      for (k = 0; k < 3; k++) {
+        var st = 1.7 + k * 0.4, e = eo(seg(l, st, st + 0.8)), b = labs[k], q = scr(cam, b.p[0], b.p[1]);
+        O(pool[k][0], e); O(pool[k][1], e * (0.75 + 0.25 * Math.sin(l * 2 + k)));
+        A(b.t, 'x', q[0] + LP[k][0]); A(b.t, 'y', q[1] + LP[k][1]);
+        var side = LP[k][2] === 'start', ex = q[0] + LP[k][0] - (side ? 12 : 0), ey = q[1] + LP[k][1] + (side ? -12 : 14);
+        A(b.ln, 'd', 'M' + f2(q[0]) + ' ' + f2(q[1]) + 'L' + f2(ex) + ' ' + f2(ey));
+        O(b.g, e * hide);
+      }
+      O(tag, eo(seg(l, 0.3, 0.9)) * hide);
     };
   }
 
-  function bcShare(L, hud, ctx) {
-    var r, c, k;
-    var dB = dust(L.back, 40, 61);
-    var dF = dust(L.front, 6, 71, { r0: 4, r1: 6, a: 0.16, vx: 22, fill: '#56718D' });
+  /* 4. 드론 상공 측정. 1칸 = 4 m 로 보고 높이를 맞춘다 */
+  var DV = S.view(650, 588, 62), DM = 62 / 4, DR = { x: 672, y: 588 - 25 * 62 / 4 };
+  /* 옥상 설비가 있는 중심 건물: 난간, 채광창, 공조기, 배관, 굴뚝 */
+  function roof(g, V) {
+    var x = -2.3, y = -2.0, w = 4.2, d = 3.8, h = 1.6, c = TONES[1], k;
+    S.box(g, V, x, y, 0, w, d, h, c);
+    S.tile(g, V, x + 0.14, y + 0.14, w - 0.28, d - 0.28, { fill: '#5F788D' }, h);
+    S.poly(g, V, [[x + 0.14, y + 0.14, h], [x + w - 0.14, y + 0.14, h], [x + w - 0.14, y + 0.3, h], [x + 0.3, y + 0.3, h], [x + 0.3, y + d - 0.14, h], [x + 0.14, y + d - 0.14, h]], { fill: '#3F586E' });
+    [0.42, 0.98].forEach(function (z, i) {
+      winRow(g, V, x, y, z, w, d, 'L', 8, 0.3, i ? P.lit : '#0E2132', i ? 0.85 : 0.6); winRow(g, V, x, y, z, w, d, 'R', 7, 0.3, i ? '#0E2132' : P.lit, 0.6);
+    });
+    S.cyl(g, V, D, x + 0.95, y + 0.9, h, 0.2, 1.5, { hole: true });
+    S.cyl(g, V, D, x + 1.7, y + 0.75, h, 0.14, 1.05, { hole: true });
+    S.box(g, V, x + 2.6, y + 0.55, h, 1.1, 0.8, 0.42, TONES[3]);
+    for (k = 0; k < 3; k++) S.box(g, V, x + 0.55, y + 1.75 + k * 0.62, h, 1.5, 0.3, 0.16, { top: '#A9CFE4', left: '#4E6E86', right: '#38546A' });
+    [[2.65, 1.9], [2.65, 2.75]].forEach(function (a) {
+      S.box(g, V, x + a[0], y + a[1], h, 1.05, 0.6, 0.36, TONES[1]);
+      var p = V.p(x + a[0] + 0.52, y + a[1] + 0.3, h + 0.36); ell(g, p[0], p[1], 19, 11, '#22394F'); ell(g, p[0], p[1], 6, 3.5, '#8199AD');
+    });
+  }
+  function vcDrone(L, hud) {
+    var V = DV, g = grp(L.mid), k;
+    ell(g, 650, 690, 640, 300, D.shade);
+    S.box(g, V, -5.1, -5.1, -0.5, 10.2, 10.2, 0.5, { top: '#223E58', left: '#0F2133', right: '#0A1928' });
+    S.tile(g, V, -5.1, 2.7, 10.2, 1.9, { fill: '#152B40' });
+    var dd = '';
+    for (k = -4.8; k < 5; k += 0.9) { var a = V.p(k, 3.65), b = V.p(k + 0.42, 3.65); dd += 'M' + f2(a[0]) + ' ' + f2(a[1]) + 'L' + f2(b[0]) + ' ' + f2(b[1]); }
+    el('path', { d: dd, stroke: '#6A859F', 'stroke-width': 3, opacity: 0.8 }, g);
+    building(g, V, ['b', 0, 0, 1.9, 2.4, 1.0], -4.7, -4.7, 4);
+    building(g, V, ['b', 0, 0, 3.6, 1.6, 0.85], -2.2, -4.7, 12);
+    building(g, V, ['b', 0, 0, 2.4, 2.2, 1.25], 2.2, -4.7, 23);
+    building(g, V, ['b', 0, 0, 1.7, 3.6, 0.8], -4.7, -1.6, 31);
+    roof(g, V);
+    [[3.5, -1.2], [3.5, 0.3], [3.5, 1.8]].forEach(function (a) { S.cyl(g, V, D, a[0], a[1], 0, 0.5, 1.15, { fill: D.metal, top: '#C4D1DC' }); });
+    [[-4.6, 2.35], [-3.2, 2.35], [-1.0, 2.35], [0.6, 2.35], [2.1, 2.35]].forEach(function (a) { tree(g, V, a[0], a[1], 1.1); });
+    /* 측정 차량(정차) */
+    var vp = V.p(1.4, 3.65, 0), vg = grp(g);
+    T(vg, 'translate(' + f2(vp[0]) + ',' + f2(vp[1]) + ')');
+    S.van(vg, S.view(0, 0, 80), 'x+');
+    [[-4.4, 4.85], [-2.4, 4.85], [3.4, 4.85], [4.85, 4.85]].forEach(function (a) { tree(g, V, a[0], a[1], 1.1); });
+    /* 굴뚝에서 오르는 연기: 드론이 이 안을 가로지른다 */
+    var st = V.p(-1.35, -1.1, 3.1);
+    var sm = plumes(L.mid, [[st[0], st[1], true]], 16, { sp: 0.12, dx: 230, dy: 330, r0: 14, r1: 96, a: 0.7 });
+    var sm2 = plumes(L.mid, [[st[0], st[1], false]], 9, { sp: 0.14, dx: 250, dy: 330, r0: 12, r1: 90, a: 0.6 });
+    /* 높이 눈금: 지면에서 수직으로 */
+    var hp = V.p(-5.1, 5.1, 0), rul = grp(L.mid), y20 = hp[1] - 20 * DM, y30 = hp[1] - 30 * DM;
+    el('path', { d: 'M' + f2(hp[0]) + ' ' + hp[1] + 'V' + f2(y30), stroke: '#7E97AE', 'stroke-width': 2 }, rul);
+    var band = el('path', { d: 'M' + f2(hp[0]) + ' ' + f2(y20) + 'V' + f2(y30), stroke: P.green, 'stroke-width': 7, 'stroke-linecap': 'round' }, rul);
+    /* 드론 */
+    var dg = grp(L.mid), tube = el('path', { fill: 'none', stroke: '#C9D6E2', 'stroke-width': 4, 'stroke-linecap': 'round' }, dg);
+    var bag = grp(dg), bagB = ell(bag, 0, 0, 30, 38, D.glass);
+    ell(bag, 0, 0, 26, 34, 'rgba(242,174,69,.32)'); ell(bag, -9, -13, 9, 12, D.spec); rect(bag, -6, -44, 12, 9, '#DCE6EF');
+    var dr = S.drone(dg, D, 1.45);
+    var alt = grp(hud), altT = txt(alt, 0, 0, '상공 20–30 m', 40, { w: 700 });
+    var sl = grp(hud), ln = lead(sl), sT = txt(sl, 0, 0, '공기 시료 채취', 38, { w: 700 });
+    return function (l, cam) {
+      sm(l + 9, 1); sm2(l + 9, 1);
+      var up = eio(seg(l, 0.3, 2.0)), ac = eio(seg(l, 1.1, 3.0));
+      var x = lerp(1010, DR.x, ac), y = lerp(500, DR.y, up) + Math.sin(l * 1.9) * 4;
+      T(dg, 'translate(' + f2(x) + ',' + f2(y) + ')');
+      T(dr.g, 'rotate(' + f2(-8 * Math.sin(Math.PI * ac) + Math.sin(l * 1.4)) + ')');
+      for (var q = 0; q < 4; q++) A(dr.props[q], 'rx', (q < 2 ? 32 : 40) * (0.62 + 0.38 * Math.abs(Math.cos(l * 31 + q))));
+      var dn = eio(seg(l, 2.7, 3.3)), fi = eio(seg(l, 3.0, 4.3)), by = 24 + 66 * dn, bs = lerp(0.35, 1, fi);
+      A(tube, 'd', 'M0 20V' + f2(by)); O(tube, seg(l, 2.7, 2.9));
+      T(bag, 'translate(0,' + f2(by + 40 * bs) + ') scale(' + f2(bs) + ')'); O(bag, seg(l, 2.9, 3.2));
+      A(bagB, 'rx', 30 + Math.sin(l * 2));
+      O(band, eo(seg(l, 0.9, 1.6)));
+      var a = scr(cam, hp[0], (y20 + y30) / 2);
+      A(altT, 'x', a[0] + 26); A(altT, 'y', a[1] + 14); O(alt, eo(seg(l, 1.0, 1.6)));
+      var b = scr(cam, x + 32, y + by + 40), e = eo(seg(l, 3.4, 4.0));
+      A(ln, 'd', 'M' + f2(b[0]) + ' ' + f2(b[1]) + 'L' + f2(lerp(b[0], pick2(838, 712), e)) + ' ' + f2(lerp(b[1], pick2(236, 486), e)));
+      A(sT, 'x', pick2(852, 724)); A(sT, 'y', pick2(248, 498)); O(sl, e);
+    };
+  }
+
+  /* 5. 지역별 화학 조성 — 개념도: 수치·축 눈금 없음 */
+  var VPROF = [
+    { dom: ['톨루엔', '자일렌+에틸벤젠'], near: '화학제품 제조시설 인근', h: [1.0, 0.78, 0.2, 0.14, 0.22, 0.16], hi: [0, 1] },
+    { dom: ['메틸에틸케톤(MEK)', '톨루엔'], near: '페인트 제조시설 인근', h: [0.74, 0.18, 1.0, 0.16, 0.2, 0.24], hi: [2, 0] },
+    { dom: ['톨루엔', '아크롤레인'], near: '도장시설 인근', h: [1.0, 0.2, 0.16, 0.7, 0.22, 0.18], hi: [0, 3] }
+  ];
+  function vcProfile(L, hud) {
+    var MAXH = pick2(262, 196), BW = pick2(19, 23), GAP = pick2(56, 64), cols = [], k, q;
+    D.lin('barG', [[0, mix(P.green, '#ffffff', 0.18)], [1, P.greenD]], { x2: 0, y2: 1 });
+    D.lin('barS', [[0, mix(P.sky, '#ffffff', 0.2)], [1, '#4B8FB4']], { x2: 0, y2: 1 });
+    for (k = 0; k < 3; k++) {
+      var pr = VPROF[k], cx = 206 + k * 394, x0 = pick2(cx - 162, 566), BASE = pick2(566, 362 + k * 358), bars = [];
+      for (q = 0; q < 6; q++) {
+        var hi = pr.hi.indexOf(q) >= 0, bx = x0 + q * GAP;
+        [D.barG, D.barS].forEach(function (f, i) {
+          bars.push({ n: el('rect', { x: bx + i * (BW + 3), y: BASE, width: BW, height: 0, rx: 5, fill: hi ? f : i ? '#54708A' : '#3E5870' }, L.mid), h: MAXH * pr.h[q], t: 0.6 + k * 0.3 + q * 0.06 + i * 0.7, y: BASE });
+        });
+      }
+      el('rect', { x: x0 - 14, y: BASE, width: pick2(350, 396), height: 3, fill: '#5B7690' }, L.mid);
+      /* 받침 위의 시설 모형 */
+      var V = S.view(cx, 672, 31), mg = grp(L.mid);
+      vis(mg, !MOB);
+      ell(mg, cx, 722, 172, 56, D.shade);
+      S.box(mg, V, -2.6, -1.9, -0.3, 5.2, 3.8, 0.3, { top: '#223E58', left: '#0F2133', right: '#0A1928' });
+      if (k === 0) {
+        building(mg, V, ['b', 0, 0, 2.2, 2.6, 1.1], -2.2, -1.4, 4);
+        [[0.9, -0.8], [2.0, -0.8], [0.9, 0.7], [2.0, 0.7]].forEach(function (a) { S.cyl(mg, V, D, a[0], a[1], 0, 0.4, 1.2, { fill: D.metal, top: '#C4D1DC' }); });
+      } else if (k === 1) {
+        building(mg, V, ['p', 0, 0, 3.0, 2.8, 1.0, 1.9], -2.2, -1.5, 2);
+        building(mg, V, ['b', 0, 0, 1.1, 2.6, 0.7], 1.2, -1.4, 12);
+      } else {
+        building(mg, V, ['b', 0, 0, 2.6, 2.8, 0.9, 1.7], -2.2, -1.5, 23);
+        building(mg, V, ['b', 0, 0, 1.5, 1.3, 0.8, 1.5], 0.8, -1.5, 31);
+        building(mg, V, ['b', 0, 0, 1.5, 1.2, 1.2], 0.8, 0.1, 4);
+      }
+      var hd = grp(hud), dm = grp(hud), nr = grp(hud);
+      var tx0 = pick2(cx, 54), an = pick2('middle', 'start'), ty = k * 358;
+      txt(hd, tx0, pick2(134, 188 + ty), '우선 조사 지역 ' + (k + 1), pick2(40, 48), { anchor: an, w: 700 });
+      txt(dm, tx0, pick2(192, 250 + ty), pr.dom[0], pick2(34, 40), { anchor: an, fill: P.green }); txt(dm, tx0, pick2(236, 302 + ty), pr.dom[1], pick2(34, 40), { anchor: an, fill: P.green });
+      txt(nr, tx0, pick2(806, 360 + ty), pr.near, 32, { anchor: an, fill: P.sub });
+      cols.push({ bars: bars, hd: hd, dm: dm, nr: nr, d: k * 0.3 });
+    }
+    var leg = el('g', {}, el('g', { transform: pick2('', 'translate(-386,-784)') }, hud));
+    el('rect', { x: 442, y: 846, width: 26, height: 26, rx: 5, fill: D.barG }, leg); txt(leg, 480, 871, '지상', 34, {});
+    el('rect', { x: 632, y: 846, width: 26, height: 26, rx: 5, fill: D.barS }, leg); txt(leg, 670, 871, '드론', 34, {});
+    return function (l) {
+      for (k = 0; k < 3; k++) {
+        var c = cols[k];
+        show(c.hd, l, 0.2 + c.d); show(c.dm, l, 1.7 + c.d); show(c.nr, l, 2.3 + c.d);
+        for (q = 0; q < c.bars.length; q++) { var b = c.bars[q], h = b.h * eo(seg(l, b.t, b.t + 1.1)); A(b.n, 'y', b.y - h); A(b.n, 'height', h); }
+      }
+      show(leg, l, 1.2);
+    };
+  }
+
+  /* =========================================================
+     논문 — 블랙카본
+     ========================================================= */
+  var BC1 = { x: 620, y: 452, R: 224, r: 92 };
+  var BC2 = { x0: 606, y0: 196, p: 57, r: 25, fr: 4, fc: 2 }; /* 확대 시작 칸 */
+  var BC3 = { lx: 310, rx: 890, y: 252, R: 150 };
+  var BC4 = { x: 770, y: 446, R: 318 };
+  var MATCH_R = 300; /* 이어지는 장면에서 화면 속 물체의 반지름 */
+
+  /* 유리구슬: 뒷면 → (속) → 앞면 반사광. 돌려받은 g 안에 속을 넣는다 */
+  function glass(parent, x, y, r) {
+    var g = el('g', { transform: 'translate(' + f2(x) + ',' + f2(y) + ')' }, parent);
+    circ(g, 0, 0, r, D.glass);
+    var warm = circ(g, 0, 0, r, D.glassWarm), core = grp(g);
+    O(warm, 0);
+    /* 오른쪽 아래 되비침, 왼쪽 위 반사광 */
+    el('path', { d: 'M' + f2(r * 0.86) + ' ' + f2(r * 0.12) + 'A' + f2(r * 0.87) + ' ' + f2(r * 0.87) + ' 0 0 1 ' + f2(r * 0.02) + ' ' + f2(r * 0.87) + 'A' + f2(r * 1.02) + ' ' + f2(r * 1.02) + ' 0 0 0 ' + f2(r * 0.86) + ' ' + f2(r * 0.12) + 'Z', fill: '#E4F4FF', opacity: 0.3 }, g);
+    el('ellipse', { rx: f2(r * 0.3), ry: f2(r * 0.15), fill: D.spec, opacity: 0.85, transform: 'translate(' + f2(-r * 0.45) + ',' + f2(-r * 0.58) + ') rotate(-38)' }, g);
+    return { g: g, warm: warm, core: core };
+  }
+  /* 그을음 뭉치: 작은 검은 구를 깊이 순서로 쌓는다 */
+  function soot(parent, r, n, seed) {
+    var g = grp(parent), list = [], k;
+    for (k = 0; k < n; k++) {
+      var a = k * 2.399 + rnd(seed + k) * 0.8, z = 1 - 2 * (k + 0.5) / n, q = Math.sqrt(1 - z * z), d = r * (0.5 + rnd(seed + k * 5) * 0.26);
+      list.push([Math.cos(a) * q * d, Math.sin(a) * q * d, z, r * (0.27 + rnd(seed + k * 9) * 0.1)]);
+    }
+    list.push([0, 0, -2, r * 0.62]);
+    list.sort(function (a, b) { return a[2] - b[2]; });
+    list.forEach(function (s) { circ(g, s[0], s[1], s[3], D.sBlack); });
+    return g;
+  }
+
+  /* 부드러운 빛줄기: 넓고 옅은 띠 위에 좁고 밝은 띠. 길이는 폭/높이 속성으로 바꾼다 */
+  function beam(parent, x, y, w, h, thick, fill, down) {
+    var g = grp(parent), n = [[1, 0.22], [0.62, 0.32], [0.3, 0.5], [0.1, 0.9]].map(function (a) {
+      var t = thick * a[0];
+      return down ? rect(g, x - t / 2, y, t, h, fill, a[1]) : rect(g, x, y - t / 2, w, t, fill, a[1]);
+    });
+    return { g: g, len: function (v) { n.forEach(function (r) { A(r, down ? 'height' : 'width', Math.max(1, v)); }); } };
+  }
+
+  function bcModel(L, hud) {
+    var mv = motes(L.back, 14, 3), g = grp(L.mid), beams = [], B = BC1;
+    ell(g, B.x + 20, B.y + 300, 330, 60, D.shade);
+    var bg = grp(g);
+    [-150, -75, 0, 75, 150].forEach(function (dy, k) {
+      var hit = Math.abs(dy) < 90, y = B.y + dy, h = 54, xe = hit ? B.x - Math.sqrt(B.r * B.r - dy * dy * 0.7) + 26 : B.x + Math.sqrt(B.R * B.R - dy * dy);
+      var b = { hit: hit, xe: xe, y: y, n: beam(bg, -80, y, 10, 0, h, hit ? D.beamIn : D.beamThru), o: hit ? null : beam(bg, xe, y, W + 80 - xe, 0, h, D.beamOut), p: [], k: k };
+      for (var q = 0; q < 2; q++) b.p.push(ell(bg, 0, y, 74, 9, D.spec));
+      beams.push(b);
+    });
+    var gl = glass(g, B.x, B.y, B.R), hot = circ(gl.core, 0, 0, 190, D.hot), core = soot(gl.core, B.r, 30, 5);
+    var tag = grp(hud); txt(tag, pick2(60, 52), pick2(104, 116), '기존 기후 모델', 50, { w: 700 });
+    var lab = grp(hud), ln = lead(lab); txt(lab, pick2(912, 700), pick2(812, 1040), '핵 1개', 66, { w: 700 });
+    return function (l, cam, d) {
+      mv(l);
+      var hide = 1 - seg(l, d - ZOUT, d - ZOUT + 0.35), ab = eio(seg(l, 1.3, 2.6));
+      beams.forEach(function (b) {
+        var e = eio(seg(l, 0.3 + b.k * 0.06, 1.6 + b.k * 0.06));
+        if (b.hit) b.n.len((b.xe + 80) * e); else { b.n.len(b.xe + 80); O(b.n.g, e); }
+        if (b.o) O(b.o.g, e);
+        for (var q = 0; q < 2; q++) {
+          var a = mod(l * 0.42 + q * 0.5 + b.k * 0.17, 1), end = b.hit ? b.xe - 60 : W + 100;
+          A(b.p[q], 'cx', lerp(-80, end, a));
+          O(b.p[q], e * (b.hit ? 1 - Math.pow(a, 6) : 1 - 0.75 * a) * 0.7);
+        }
+      });
+      O(hot, ab * (0.82 + 0.12 * Math.sin(l * 2.2)));
+      T(core, 'rotate(' + f2(l * 3) + ')');
+      O(tag, eo(seg(l, 0.2, 0.8)) * hide);
+      var c = scr(cam, B.x + 58, B.y + 66), e2 = eo(seg(l, 1.8, 2.5));
+      A(ln, 'd', 'M' + f2(c[0]) + ' ' + f2(c[1]) + 'L' + f2(lerp(c[0], pick2(896, 716), e2)) + ' ' + f2(lerp(c[1], pick2(780, 974), e2)));
+      O(lab, e2 * hide);
+    };
+  }
+
+  function bcShare(L, hud) {
+    var mv = motes(L.back, 12, 61), k, r, c, order = [], pick = {}, cnt = 0, focus = BC2.fr * 10 + BC2.fc;
     /* 21개 고르기: 확대 시작 칸은 제외 */
-    var order = [];
     for (k = 0; k < 100; k++) order.push({ k: k, v: rnd(k * 3 + 17) });
     order.sort(function (a, b) { return a.v - b.v; });
-    var pick = {}, cnt = 0, focusK = BC2.fr * 10 + BC2.fc;
-    for (k = 0; k < 100 && cnt < 21; k++) {
-      if (order[k].k === focusK) continue;
-      pick[order[k].k] = cnt++;
-    }
-    var cells = [], grid = el('g', {}, L.mid);
-    for (r = 0; r < 10; r++) for (c = 0; c < 10; c++) {
-      k = r * 10 + c;
-      var cx = BC2.x0 + c * BC2.p, cy = BC2.y0 + r * BC2.p;
-      var g = el('g', {}, grid);
-      var shell = el('circle', { cx: 0, cy: 0, r: BC2.r, fill: 'rgba(184,204,224,.05)', stroke: P.line, 'class': w(2) }, g);
-      var multi = pick[k] != null, cores = [];
-      var n = multi ? 2 + Math.floor(rnd(k * 5 + 1) * 3) : 1;
-      for (var q = 0; q < n; q++) {
-        var ang = q / n * 6.283 + rnd(k + q) * 1.2;
-        cores.push({ n: el('circle', { cx: 0, cy: 0, r: 7, fill: P.core, stroke: '#3B4A5C', 'class': w(1) }, g), tx: Math.cos(ang) * 8.5, ty: Math.sin(ang) * 8.5 });
-      }
-      cells.push({ g: g, shell: shell, cores: cores, multi: multi, at: multi ? 1.7 + pick[k] * 0.085 : 0, cx: cx, cy: cy, ph: rnd(k * 7) * 6.28 });
-    }
-    var scan = el('line', { y1: 150, y2: 746, stroke: P.ember, 'class': w(2) }, L.mid);
-
-    var tag = el('g', {}, hud);
-    txt(tag, 64, 104, '산불 연기 속 블랙카본 입자', 38, { fill: P.mute, w: 600 });
-    var num = BigNum(ctx, hud, 56, 560, 210, { fill: P.ember });
-    var lab = el('g', {}, hud);
-    txt(lab, 64, 640, '핵이 여러 개인 입자', 46, { w: 700 });
-    var legend = el('g', {}, hud);
-    el('circle', { cx: 84, cy: 724, r: 18, fill: 'rgba(242,163,58,.2)', stroke: P.ember, 'stroke-width': 2 }, legend);
-    el('circle', { cx: 78, cy: 720, r: 5, fill: P.core }, legend);
-    el('circle', { cx: 90, cy: 728, r: 5, fill: P.core }, legend);
-    txt(legend, 116, 737, '입자 100개 중', 38, { fill: P.mute, w: 600 });
-
-    return function (l, cam) {
-      var q, k2, lit = 0;
-      dB(l); dF(l);
-      var sx = mod(l - 1.2, 2.4) / 2.4, scanX = lerp(580, 1160, sx);
-      A(scan, 'x1', scanX); A(scan, 'x2', scanX);
-      O(scan, seg(l, 1.2, 1.5) * 0.55 * Math.sin(Math.PI * sx));
-      for (k2 = 0; k2 < cells.length; k2++) {
-        var ce = cells[k2];
-        var bob = Math.sin(l * 1.4 + ce.ph) * 1.6;
-        var p = ce.multi ? seg(l, ce.at, ce.at + 0.4) : 0;
-        var near = ce.multi && p > 0 ? Math.max(0, 1 - Math.abs(ce.cx - scanX) / 60) : 0;
-        var sc = 1 + 0.25 * Math.sin(Math.PI * p) + 0.06 * near;
-        T(ce.g, 'translate(' + ce.cx + ',' + f2(ce.cy + bob) + ') scale(' + f2(sc) + ')');
-        if (ce.multi) {
-          if (p >= 0.5) lit++;
-          A(ce.shell, 'fill', p > 0 ? 'rgba(242,163,58,' + f2(0.08 + 0.14 * p + 0.12 * near) + ')' : 'rgba(184,204,224,.05)');
-          A(ce.shell, 'stroke', p > 0.3 ? P.ember : P.line);
-          var e = eo(p);
-          for (q = 0; q < ce.cores.length; q++) {
-            var co = ce.cores[q];
-            A(co.n, 'cx', co.tx * e); A(co.n, 'cy', co.ty * e); A(co.n, 'r', lerp(7, 5.2, e));
-          }
-        } else {
-          O(ce.g, 1 - 0.45 * seg(l, 1.8, 3.2));
+    for (k = 0; k < 100 && cnt < 21; k++) if (order[k].k !== focus) pick[order[k].k] = cnt++;
+    var one = [], multi = [], g = grp(L.mid), rows = [];
+    for (r = 0; r < 10; r++) {
+      var rg = [grp(g), grp(g)]; rows.push(rg);
+      for (c = 0; c < 10; c++) {
+        k = r * 10 + c;
+        var m = pick[k] != null, b = glass(rg[m ? 1 : 0], BC2.x0 + c * BC2.p, BC2.y0 + r * BC2.p, BC2.r), n = m ? 2 + Math.floor(rnd(k * 5 + 1) * 2) : 1, cs = [];
+        for (var q = 0; q < n; q++) {
+          var an = q / n * TAU + rnd(k) * 3;
+          cs.push({ n: soot(b.core, m ? 9.4 : 11.5, 7, k + q * 3), x: Math.cos(an) * 10.5, y: Math.sin(an) * 10.5 });
         }
+        if (m) multi.push({ b: b, cs: cs, at: 1.6 + pick[k] * 0.085, x: BC2.x0 + c * BC2.p, y: BC2.y0 + r * BC2.p });
       }
-      fade(tag, l, 0.9, 1.4, 14);
-      num.set(seg(l, 1.5, 2.0), lit + '%');
-      fade(lab, l, 2.1, 2.6, 16);
-      fade(legend, l, 2.4, 2.9, 12);
+    }
+    var tag = grp(hud); txt(tag, pick2(60, 52), pick2(104, 116), '산불 연기 속 블랙카본', 50, { w: 700 });
+    var num = big(hud, pick2(50, 44), pick2(540, 1112), pick2(230, 196), { fill: P.amber });
+    var lab = grp(hud); txt(lab, pick2(62, 500), pick2(618, 1038), '핵이 여러 개인 입자', 44, { w: 700 }); txt(lab, pick2(62, 500), pick2(672, 1096), '입자 100개 중 21개', 36, { fill: P.sub });
+    return function (l) {
+      mv(l);
+      var lit = 0, q, dim = 1 - 0.35 * eio(seg(l, 1.8, 3.4));
+      for (q = 0; q < 10; q++) O(rows[q][0], dim);
+      for (k = 0; k < multi.length; k++) {
+        var m = multi[k], p = seg(l, m.at, m.at + 0.6), e = eio(p);
+        if (p >= 0.5) lit++;
+        O(m.b.warm, e);
+        T(m.b.g, 'translate(' + m.x + ',' + m.y + ') scale(' + f2(1 + 0.12 * e) + ')');
+        for (q = 0; q < m.cs.length; q++) T(m.cs[q].n, 'translate(' + f2(m.cs[q].x * e) + ',' + f2(m.cs[q].y * e) + ')');
+      }
+      show(tag, l, 1.3);
+      num.set(seg(l, 1.4, 2.0), lit + '%');
+      show(lab, l, 2.0);
     };
   }
 
-  function bcRatio(L, hud, ctx) {
-    var k;
-    var dB = dust(L.back, 40, 91);
-    var dF = dust(L.front, 6, 97, { r0: 4, r1: 6, a: 0.16, vx: 22, fill: '#56718D' });
-    var base = 640;
-    function particle(x, multi) {
-      var g = el('g', {}, L.mid);
-      var glow = el('circle', { cx: x, cy: BC3.y, r: multi ? 86 : 50, fill: P.ember, filter: 'url(#' + ctx.glowId + ')' }, g);
-      var shell = el('circle', { cx: x, cy: BC3.y, r: BC3.R, fill: 'rgba(184,204,224,.06)', stroke: P.line, 'class': w(2) }, g);
-      el('path', { d: 'M' + (x - 80) + ' ' + (BC3.y - 46) + 'A96 96 0 0 1 ' + (x - 26) + ' ' + (BC3.y - 90), fill: 'none', stroke: P.ink, 'class': w(2), opacity: 0.4, 'stroke-linecap': 'round' }, g);
-      var cores = [], pos = multi ? [[-34, -20, 28], [30, -26, 24], [2, 32, 27]] : [[0, 0, 42]];
-      for (var q = 0; q < pos.length; q++) {
-        var wrap = el('g', { transform: 'translate(' + (x + pos[q][0]) + ',' + (BC3.y + pos[q][1]) + ')' }, g);
-        cores.push({ g: soot(wrap, pos[q][2], 11 + q * 13 + (multi ? 40 : 0)), x: pos[q][0], r: pos[q][2] });
-      }
-      /* 위에서 내려오는 같은 빛줄기 5개 */
-      var rays = [];
-      for (q = 0; q < 5; q++) {
-        var dx = (q - 2) * 34, hitY = null;
-        for (var j = 0; j < pos.length; j++) {
-          if (Math.abs(dx - pos[j][0]) < pos[j][2] * 0.85) {
-            var yy = BC3.y + pos[j][1] - Math.sqrt(Math.pow(pos[j][2], 2) - Math.pow(dx - pos[j][0], 2)) + 6;
-            if (hitY === null || yy < hitY) hitY = yy;
-          }
-        }
-        var yin = BC3.y - Math.sqrt(BC3.R * BC3.R - dx * dx), yout = BC3.y + Math.sqrt(BC3.R * BC3.R - dx * dx);
-        var preB = el('line', { x1: x + dx, x2: x + dx, y1: -40, y2: -40, stroke: P.ray, 'class': w(1), opacity: 0.22 }, g);
-        var pre = el('line', { x1: x + dx, x2: x + dx, y1: -40, y2: -40, stroke: P.ray, 'class': w(2), 'stroke-dasharray': '80 220', 'stroke-linecap': 'round' }, g);
-        var postB = hitY === null ? el('line', { x1: x + dx, x2: x + dx, y1: yout, y2: yout, stroke: P.ray, 'class': w(1), opacity: 0.12 }, g) : null;
-        var post = hitY === null ? el('line', { x1: x + dx, x2: x + dx, y1: yout, y2: yout, stroke: P.ray, 'class': w(2), 'stroke-dasharray': '80 220', 'stroke-linecap': 'round' }, g) : null;
-        var fl = hitY !== null ? el('circle', { cx: x + dx, cy: f2(hitY), r: 5, fill: P.ember }, g) : null;
-        rays.push({ pre: pre, preB: preB, post: post, postB: postB, fl: fl, end: hitY !== null ? hitY : yin, yout: yout, d: q * 0.06, off: rnd(q * 17 + x) * 300 });
-      }
-      var heat = [el('circle', { cx: x, cy: BC3.y, r: BC3.R, fill: 'none', stroke: P.ember, 'class': w(2) }, g),
-        el('circle', { cx: x, cy: BC3.y, r: BC3.R, fill: 'none', stroke: P.red, 'class': w(1) }, g)];
-      return { g: g, glow: glow, shell: shell, cores: cores, rays: rays, heat: heat, multi: multi };
+  function bcRatio(L, hud) {
+    var mv = motes(L.back, 12, 91), BASE = 772, UNIT = pick2(138, 168);
+    D.lin('barA', [[0, '#FFCB80'], [1, '#C97F22']], { x2: 0, y2: 1 });
+    D.lin('barN', [[0, '#8BA2B7'], [1, '#4C657C']], { x2: 0, y2: 1 });
+    function particle(x, pos) {
+      var g = grp(L.mid), R = BC3.R, y = BC3.y, bs = [];
+      [-102, -51, 0, 51, 102].forEach(function (dx, k) {
+        var hit = null;
+        pos.forEach(function (p) { if (Math.abs(dx - p[0]) < p[2] + 6) { var yy = y + p[1]; if (hit === null || yy < hit) hit = yy; } });
+        if (hit !== null) hit += 26;
+        var ye = hit === null ? y + Math.sqrt(R * R - dx * dx) : hit;
+        var b = { ye: ye, hit: hit !== null, k: k, x: x + dx, n: beam(g, x + dx, -240, 0, 1, 36, hit === null ? D.beamDownThru : D.beamDown, true), o: hit === null ? beam(g, x + dx, ye, 0, 110, 36, D.beamDownOut, true) : null, p: ell(g, x + dx, 0, 7, 46, D.spec) };
+        bs.push(b);
+      });
+      var gl = glass(g, x, y, R), hots = pos.map(function (p) { return circ(gl.core, p[0], p[1], p[2] * 2.3, D.hot); });
+      var cores = pos.map(function (p, i) { var w = el('g', { transform: 'translate(' + p[0] + ',' + p[1] + ')' }, gl.core); return soot(w, p[2], 16, 7 + i * 5); });
+      return { bs: bs, gl: gl, hots: hots, cores: cores };
     }
-    var pl = particle(BC3.lx, false), pr = particle(BC3.rx, true);
-    /* 막대 */
-    el('line', { x1: 120, y1: base, x2: 1080, y2: base, stroke: P.dim, 'class': w(2) }, L.mid);
-    var barL = el('rect', { x: BC3.lx - 60, width: 120, fill: 'rgba(184,204,224,.28)', stroke: P.line, 'class': w(1) }, L.mid);
-    var barR = el('rect', { x: BC3.rx - 60, width: 120, fill: 'rgba(242,163,58,.55)', stroke: P.ember, 'class': w(1) }, L.mid);
-    var unit = 110;
-
-    var vL = el('g', {}, hud), vR = el('g', {}, hud);
-    var tL = txt(vL, BC3.lx, 0, '1', 48, { anchor: 'middle', disp: true });
-    var tR = txt(vR, BC3.rx, 0, '1.81', 48, { anchor: 'middle', disp: true, fill: P.ember });
-    var labs = el('g', {}, hud);
-    txt(labs, BC3.lx, 694, '핵 1개', 38, { anchor: 'middle', fill: P.mute, w: 600 });
-    txt(labs, BC3.rx, 694, '핵 여러 개', 38, { anchor: 'middle', fill: P.mute, w: 600 });
-    var num = BigNum(ctx, hud, 56, 852, 190, { fill: P.ember });
-    var sub = el('g', {}, hud);
-    txt(sub, 1140, 852, '지름 400 nm 초과 입자', 38, { anchor: 'end', fill: P.ink, w: 600 });
-
-    function updP(pp, l, hotAmt) {
-      var q, e, a;
-      for (q = 0; q < pp.rays.length; q++) {
-        var r = pp.rays[q];
-        e = eio(seg(l, 0.4 + r.d, 1.3 + r.d));
-        A(r.pre, 'y2', lerp(-40, r.end, e)); A(r.preB, 'y2', lerp(-40, r.end, e));
-        A(r.pre, 'stroke-dashoffset', -l * 240 - r.off);
-        O(r.pre, 0.85);
-        if (r.post) {
-          var e2 = eio(seg(l, 1.1 + r.d, 1.8 + r.d));
-          A(r.post, 'y2', lerp(r.yout, base - 6, e2)); A(r.postB, 'y2', lerp(r.yout, base - 6, e2));
-          A(r.post, 'stroke-dashoffset', -l * 240 - r.off);
-          O(r.post, 0.3 * (e2 > 0 ? 1 : 0));
-        }
-        if (r.fl) {
-          a = mod(l * 1.7 + q * 0.27, 1);
-          A(r.fl, 'r', 3 + 7 * a);
-          O(r.fl, e >= 1 ? (1 - a) * 0.9 : 0);
-        }
-      }
-      for (q = 0; q < pp.cores.length; q++) T(pp.cores[q].g, 'rotate(' + f2(l * (8 + q * 3) * (q % 2 ? -1 : 1)) + ')');
-      O(pp.glow, (0.16 + 0.1 * Math.sin(l * 3)) * seg(l, 1.2, 2.0) * (0.5 + hotAmt));
-      if (pp.multi) {
-        A(pp.shell, 'fill', 'rgba(242,163,58,' + f2(0.04 + 0.12 * hotAmt) + ')');
-        A(pp.shell, 'stroke', hotAmt > 0.5 ? P.ember : P.line);
-        for (q = 0; q < 2; q++) {
-          a = mod(l * 0.8 + q * 0.5, 1);
-          A(pp.heat[q], 'r', BC3.R + 6 + 46 * a);
-          O(pp.heat[q], hotAmt * (1 - a) * 0.7);
-        }
-      } else {
-        O(pp.heat[0], 0); O(pp.heat[1], 0);
-      }
+    var pl = particle(BC3.lx, [[0, 4, 58]]), pr = particle(BC3.rx, [[-52, -30, 45], [47, -40, 41], [4, 52, 47]]);
+    ell(L.mid, 600, BASE + 8, 560, 26, D.shade);
+    rect(L.mid, 110, BASE, 980, 3, '#5B7690');
+    var bl = el('rect', { x: BC3.lx - 74, width: 148, rx: 10, fill: D.barN }, L.mid), br = el('rect', { x: BC3.rx - 74, width: 148, rx: 10, fill: D.barA }, L.mid);
+    var v1 = txt(hud, 0, 0, '1배', 60, { anchor: 'middle', w: 700 }), v2 = txt(hud, 0, 0, '', 124, { w: 700, fill: P.amber, ls: '-0.03em' });
+    var lb = grp(hud);
+    txt(lb, pick2(BC3.lx, 210), pick2(828, 990), '핵 1개로 계산', 38, { anchor: 'middle' }); txt(lb, pick2(BC3.rx, 790), pick2(828, 990), '핵 여러 개', 38, { anchor: 'middle' });
+    txt(lb, pick2(600, 500), pick2(876, 1086), '빛 흡수 비교 (지름 400 nm 초과 입자)', 32, { anchor: 'middle', fill: P.sub, w: 500 });
+    function upd(pp, l, amt) {
+      pp.bs.forEach(function (b) {
+        var e = eio(seg(l, 0.3 + b.k * 0.05, 1.4 + b.k * 0.05)), a = mod(l * 0.6 + b.k * 0.23, 1);
+        if (b.hit) b.n.len((b.ye + 240) * e); else { b.n.len(b.ye + 240); O(b.n.g, e); }
+        if (b.o) O(b.o.g, e);
+        A(b.p, 'cy', lerp(-220, b.hit ? b.ye - 40 : b.ye + 80, a)); O(b.p, e * (1 - Math.pow(a, 4)) * 0.75);
+      });
+      pp.hots.forEach(function (h, i) { O(h, amt * (0.85 + 0.12 * Math.sin(l * 2.2 + i))); });
+      pp.cores.forEach(function (c, i) { T(c, 'rotate(' + f2(l * (i % 2 ? -4 : 4)) + ')'); });
     }
-
     return function (l, cam, d) {
-      dB(l); dF(l);
-      var hot = eo(seg(l, 1.6, 3.2));
-      updP(pl, l, 0); updP(pr, l, hot);
-      var e = eo(seg(l, 1.8, 2.6)), hL = unit * e, k1 = eo(seg(l, 2.2, 3.4)), hR = unit * lerp(1, 1.81, k1) * e;
-      A(barL, 'y', base - hL); A(barL, 'height', hL);
-      A(barR, 'y', base - hR); A(barR, 'height', hR);
-      var hideE = 1 - seg(l, d - 0.85, d - 0.55);
-      var pL = scr(cam, BC3.lx, base - hL - 16), pR = scr(cam, BC3.rx, base - hR - 16);
-      A(tL, 'y', f2(pL[1])); A(tL, 'x', f2(pL[0]));
-      A(tR, 'y', f2(pR[1])); A(tR, 'x', f2(pR[0]));
-      tR.textContent = lerp(1, 1.81, k1).toFixed(2);
-      O(vL, seg(l, 2.4, 2.7) * hideE); O(vR, seg(l, 2.4, 2.7) * hideE);
-      O(labs, eo(seg(l, 1.9, 2.4)) * hideE);
-      num.set(seg(l, 2.0, 2.5), lerp(1, 1.81, k1).toFixed(2) + '×');
-      O(num.g, hideE);
-      fade(sub, l, 2.8, 3.3, 14);
-      O(sub, eo(seg(l, 2.8, 3.3)) * hideE);
+      mv(l);
+      var ab = eio(seg(l, 1.2, 2.4)), hide = 1 - seg(l, d - ZOUT, d - ZOUT + 0.35);
+      upd(pl, l, 0.55 * ab); upd(pr, l, ab); O(pr.gl.warm, 0.55 * ab);
+      var e = eo(seg(l, 1.5, 2.5)), k = eio(seg(l, 2.1, 3.6)), hl = UNIT * e, hr = UNIT * lerp(1, 1.81, k) * e;
+      A(bl, 'y', BASE - hl); A(bl, 'height', hl); A(br, 'y', BASE - hr); A(br, 'height', hr);
+      var a = scr(cam, BC3.lx, BASE - hl - 20), b = scr(cam, BC3.rx + 96, BASE - hr + 92);
+      A(v1, 'x', a[0]); A(v1, 'y', a[1]); O(v1, seg(l, 1.8, 2.3) * hide);
+      A(v2, 'x', b[0] - 356 * pick2(1, 1.03)); A(v2, 'y', b[1]); v2.setAttribute('text-anchor', 'middle');
+      v2.textContent = lerp(1, 1.81, k).toFixed(2) + '배'; O(v2, seg(l, 2.1, 2.6) * hide);
+      O(lb, eo(seg(l, 1.6, 2.2)) * hide);
     };
   }
 
+  /* 단순화한 대륙 윤곽 [위도, 경도] */
+  var LANDS = [
+    [[70, -160], [71, -128], [68, -95], [60, -94], [52, -80], [62, -76], [58, -62], [47, -56], [44, -66], [35, -76], [25, -80], [30, -90], [22, -98], [16, -88], [8, -80], [18, -104], [32, -116], [42, -124], [56, -132], [60, -148], [56, -162], [65, -166]],
+    [[11, -74], [8, -60], [0, -50], [-7, -35], [-22, -41], [-34, -54], [-45, -66], [-54, -69], [-40, -73], [-18, -71], [-5, -81]],
+    [[36, -6], [37, 10], [31, 24], [30, 33], [12, 43], [11, 51], [-4, 40], [-20, 35], [-34, 24], [-33, 18], [-15, 12], [4, 9], [5, -6], [14, -17], [28, -12]],
+    [[37, -8], [44, -1], [50, 2], [57, 10], [62, 6], [71, 26], [68, 60], [76, 104], [70, 150], [66, -172], [60, 162], [54, 138], [40, 124], [30, 121], [21, 108], [9, 105], [21, 90], [8, 78], [24, 67], [28, 50], [14, 44], [30, 34], [36, 30], [40, 20], [44, 9]],
+    [[82, -35], [76, -20], [66, -36], [60, -44], [70, -54], [78, -70]],
+    [[-12, 132], [-12, 142], [-26, 153], [-38, 147], [-34, 135], [-34, 116], [-22, 114]]
+  ];
   function bcGlobe(L, hud, ctx) {
-    var k;
-    var stars = [], sg = el('g', { fill: P.ink }, L.back);
-    for (k = 0; k < 70; k++) stars.push({ n: el('circle', { cx: f2(rnd(k * 3 + 5) * W), cy: f2(rnd(k * 5 + 9) * H), r: f2(0.8 + rnd(k * 7) * 1.6) }, sg), ph: rnd(k * 11) * 6.28 });
-    var E = BC4;
-    var halo = el('circle', { cx: E.x, cy: E.y, r: E.R + 24, fill: P.ember, filter: 'url(#' + ctx.glowId + ')' }, L.mid);
-    var gl = el('g', { transform: 'rotate(-16 ' + E.x + ' ' + E.y + ')' }, L.mid);
-    var cid = ctx.id('g');
-    var cp = el('clipPath', { id: cid }, ctx.defs);
-    el('circle', { cx: E.x, cy: E.y, r: E.R }, cp);
-    el('circle', { cx: E.x, cy: E.y, r: E.R, fill: '#0E2640' }, gl);
-    var inner = el('g', { 'clip-path': 'url(#' + cid + ')' }, gl);
-    /* 추상 대륙 */
-    var blobs = [
-      [[50, -20], [62, 10], [48, 40], [30, 30], [20, 0], [35, -25]],
-      [[20, -100], [40, -80], [30, -60], [5, -70], [-10, -85]],
-      [[-10, -60], [5, -40], [-20, -35], [-45, -60], [-30, -70]],
-      [[30, 60], [50, 90], [45, 130], [20, 120], [10, 90]],
-      [[0, 15], [15, 35], [0, 45], [-30, 30], [-20, 15]],
-      [[-20, 120], [-15, 145], [-35, 150], [-38, 125]],
-      [[60, -140], [70, -100], [60, -70], [55, -110]]
-    ];
-    var land = [];
-    for (k = 0; k < blobs.length; k++) land.push(el('path', { fill: '#183650', stroke: '#35587A', 'class': w(1) }, inner));
-    /* 위도선(직선)과 경도선 */
-    var lat = [-60, -30, 0, 30, 60];
-    for (k = 0; k < lat.length; k++) {
-      var yy = E.y - E.R * Math.sin(lat[k] * Math.PI / 180), hw = E.R * Math.cos(lat[k] * Math.PI / 180);
-      el('line', { x1: f2(E.x - hw), x2: f2(E.x + hw), y1: f2(yy), y2: f2(yy), stroke: '#2E5172', 'class': w(1), opacity: 0.8 }, inner);
-    }
-    var mer = [];
-    for (k = 0; k < 12; k++) mer.push(el('path', { fill: 'none', stroke: '#2E5172', 'class': w(1), opacity: 0.8 }, inner));
-    /* 불씨 지점 */
-    var fires = [[38, -118], [-12, -55], [-8, 22], [55, 105], [-25, 135], [12, 80], [45, -10], [62, -150]], fs = [];
-    for (k = 0; k < fires.length; k++) {
-      var fg = el('g', {}, inner);
-      var haze = el('circle', { r: 10, fill: 'url(#pmhaze)' }, fg);
-      var ring = el('circle', { r: 8, fill: 'none', stroke: P.ember, 'class': w(2) }, fg);
-      var dot = el('circle', { r: 6, fill: P.ember, stroke: P.red, 'class': w(1) }, fg);
-      fs.push({ g: fg, haze: haze, ring: ring, dot: dot, lat: fires[k][0], lon: fires[k][1], at: 1.0 + k * 0.16 });
-    }
-    el('circle', { cx: E.x, cy: E.y, r: E.R, fill: 'none', stroke: P.line, 'class': w(2) }, gl);
-    var atm = el('circle', { cx: E.x, cy: E.y, r: E.R + 10, fill: 'none', stroke: P.ember, 'class': w(4) }, gl);
-    var atm2 = el('circle', { cx: E.x, cy: E.y, r: E.R + 26, fill: 'none', stroke: P.ember, 'class': w(1), 'stroke-dasharray': '3 9' }, gl);
-
+    var E = BC4, k, sg = el('g', { fill: P.text }, L.back);
+    for (k = 0; k < 60; k++) O(circ(sg, rnd(k * 3 + 5) * W, rnd(k * 5 + 9) * H, 0.7 + rnd(k * 7) * 1.3, P.text), 0.15 + rnd(k * 9) * 0.5);
+    D.rad('atmo', [[0, '#7FC4F0', 0], [0.84, '#7FC4F0', 0], [0.865, '#8FD0F6', 0.6], [0.92, '#5AA6DA', 0.2], [1, '#5AA6DA', 0]]);
+    D.rad('atmoW', [[0, P.amber, 0], [0.8, P.amber, 0], [0.865, '#FFD9A3', 0.55], [0.9, P.amber, 0.22], [1, P.amber, 0]]);
+    D.rad('sea', [[0, '#3C7FA8'], [0.5, '#1F5478'], [1, '#0C2A44']], { cx: '34%', cy: '28%', r: '80%' });
+    D.rad('night', [[0, '#04101C', 0], [0.55, '#04101C', 0.06], [0.82, '#04101C', 0.5], [1, '#04101C', 0.86]], { cx: '34%', cy: '28%', r: '82%' });
+    D.lin('land', [[0, '#7FA383'], [1, '#4C7560']], { x2: 0.4, y2: 1 });
+    D.rad('fire', [[0, '#FFE2A8', 1], [0.25, P.amber, 0.95], [1, P.red, 0]]);
+    circ(L.mid, E.x, E.y, E.R / 0.865, D.atmo);
+    var at = circ(L.mid, E.x, E.y, E.R / 0.865, D.atmoW);
+    var cid = ctx.id('g'); circ(el('clipPath', { id: cid }, ctx.defs), E.x, E.y, E.R, '#fff');
+    circ(L.mid, E.x, E.y, E.R, D.sea);
+    var inn = el('g', { 'clip-path': 'url(#' + cid + ')' }, L.mid), tl = el('g', { transform: 'rotate(-14 ' + E.x + ' ' + E.y + ')' }, inn);
+    var land = LANDS.map(function (a, i) { return el('path', { fill: i === 4 ? '#C6D5DE' : D.land }, tl); });
+    /* 구름: 옅은 덩이 셋씩 */
+    var clouds = [[48, -40], [30, -58], [-28, -96], [12, -28], [-40, -20], [-6, -112], [58, -10], [26, -150], [-34, 10]].map(function (a, i) {
+      var g = grp(tl);
+      [[-34, 5, 40], [0, 0, 56], [38, 7, 36]].forEach(function (q) { ell(g, q[0], q[1], q[2], q[2] * 0.26, D.puff); });
+      return { g: g, a: a, s: 0.9 + rnd(i) * 0.7 };
+    });
+    var fires = [[40, -120], [54, -112], [-8, -58], [-14, -50], [4, 22], [-12, 24], [60, -105], [-20, -60]], fs = fires.map(function (a, i) {
+      var g = grp(tl);
+      var hz = [0, 1, 2].map(function (q) { return el('circle', { r: 10, fill: D.puffWarm }, g); });
+      return { g: g, hz: hz, dot: el('circle', { r: 9, fill: D.fire }, g), a: a, at: 1.0 + i * 0.14 };
+    });
+    circ(L.mid, E.x, E.y, E.R + 0.5, D.night);
     function proj(la, lo) {
-      var a = la * Math.PI / 180, b = lo * Math.PI / 180;
-      var X = Math.cos(a) * Math.sin(b), Y = Math.sin(a), Z = Math.cos(a) * Math.cos(b);
+      var a = la * Math.PI / 180, b = lo * Math.PI / 180, X = Math.cos(a) * Math.sin(b), Y = Math.sin(a), Z = Math.cos(a) * Math.cos(b);
       if (Z < 0) { var m = Math.sqrt(X * X + Y * Y) || 1; X /= m; Y /= m; }
       return [E.x + E.R * X, E.y - E.R * Y, Z];
     }
-
-    var tag = el('g', {}, hud);
-    txt(tag, 64, 104, '전 지구 모델에 넣으면', 38, { fill: P.mute, w: 600 });
-    var num = BigNum(ctx, hud, 56, 800, 200, { fill: P.ember });
-    var lab = el('g', {}, hud);
-    txt(lab, 64, 866, '전 지구 에어로졸 흡수', 44, { w: 700 });
-
+    var tag = grp(hud); txt(tag, pick2(60, 52), pick2(104, 116), '전 지구 모델에 적용', 50, { w: 700 });
+    var num = big(hud, pick2(52, 44), pick2(780, 1082), 172, { fill: P.amber });
+    var lab = grp(hud); txt(lab, pick2(62, 54), pick2(846, 1150), '에어로졸의 빛 흡수 증가', 42, { w: 700 });
     return function (l) {
-      var q, j;
-      for (q = 0; q < stars.length; q++) O(stars[q].n, 0.25 + 0.35 * (0.5 + 0.5 * Math.sin(l * 1.4 + stars[q].ph)));
-      var rot = -30 + l * 16;
-      for (q = 0; q < blobs.length; q++) {
-        var dd = '', vis2 = 0;
-        for (j = 0; j < blobs[q].length; j++) {
-          var p = proj(blobs[q][j][0], blobs[q][j][1] + rot);
-          if (p[2] > 0) vis2++;
-          dd += (j ? 'L' : 'M') + f2(p[0]) + ' ' + f2(p[1]);
+      var rot = 48 + l * 9, q, j;
+      for (q = 0; q < LANDS.length; q++) {
+        var pp = LANDS[q].map(function (a) { return proj(a[0], a[1] + rot); }), n = pp.length, on = 0, d = '';
+        for (j = 0; j < n; j++) {
+          var a = pp[j], b = pp[(j + 1) % n], z = pp[(j + n - 1) % n];
+          if (a[2] > 0) on++;
+          if (!j) d = 'M' + f2((z[0] + a[0]) / 2) + ' ' + f2((z[1] + a[1]) / 2);
+          d += 'Q' + f2(a[0]) + ' ' + f2(a[1]) + ' ' + f2((a[0] + b[0]) / 2) + ' ' + f2((a[1] + b[1]) / 2);
         }
-        A(land[q], 'd', vis2 ? dd + 'Z' : 'M0 0');
+        vis(land[q], on > 0); if (on) A(land[q], 'd', d + 'Z');
       }
-      for (q = 0; q < mer.length; q++) {
-        var lo = mod(q * 30 + rot, 360) * Math.PI / 180;
-        if (Math.cos(lo) <= 0) { A(mer[q], 'd', 'M0 0'); continue; }
-        var rx = Math.abs(E.R * Math.sin(lo)), sw = Math.sin(lo) > 0 ? 1 : 0;
-        A(mer[q], 'd', 'M' + E.x + ' ' + (E.y - E.R) + 'A' + f2(rx) + ' ' + E.R + ' 0 0 ' + sw + ' ' + E.x + ' ' + (E.y + E.R));
-      }
-      var spread = eo(seg(l, 1.6, 3.6));
+      clouds.forEach(function (c) { var p = proj(c.a[0], c.a[1] + rot + l * 2); O(c.g, clamp(p[2] * 2.4 - 0.2, 0, 0.85)); T(c.g, 'translate(' + f2(p[0]) + ',' + f2(p[1]) + ') scale(' + f2(c.s * Math.max(0.05, p[2])) + ',' + f2(c.s) + ')'); });
+      var sp = eio(seg(l, 1.4, 3.8));
       for (q = 0; q < fs.length; q++) {
-        var f = fs[q], pp = proj(f.lat, f.lon + rot);
-        var on = seg(l, f.at, f.at + 0.3) * (pp[2] > 0.08 ? Math.min(1, pp[2] * 3) : 0);
-        T(f.g, 'translate(' + f2(pp[0]) + ',' + f2(pp[1]) + ')');
-        O(f.g, on);
-        var a = mod(l * 1.1 + q * 0.37, 1);
-        A(f.ring, 'r', 6 + 26 * a); O(f.ring, 1 - a);
-        A(f.dot, 'r', 5 + 2 * Math.sin(l * 5 + q));
-        A(f.haze, 'r', 10 + 70 * spread * pp[2]); O(f.haze, 0.9 * spread);
+        var f = fs[q], p = proj(f.a[0], f.a[1] + rot), o = eo(seg(l, f.at, f.at + 0.6)) * clamp(p[2] * 3, 0, 1);
+        T(f.g, 'translate(' + f2(p[0]) + ',' + f2(p[1]) + ')'); O(f.g, o);
+        A(f.dot, 'r', 10 + Math.sin(l * 4 + q));
+        for (j = 0; j < 3; j++) { A(f.hz[j], 'cx', (j * 34) * sp * p[2]); A(f.hz[j], 'cy', -j * 12 * sp); A(f.hz[j], 'r', (14 + (44 + j * 16) * sp) * (0.4 + 0.6 * p[2])); }
       }
-      var absorb = eo(seg(l, 1.8, 3.4));
-      O(halo, (0.14 + 0.05 * Math.sin(l * 2)) * absorb);
-      O(atm, 0.55 * absorb);
-      O(atm2, 0.6 * absorb);
-      T(atm2, 'rotate(' + f2(l * 6) + ' ' + E.x + ' ' + E.y + ')');
-      fade(tag, l, 0.9, 1.4, 14);
-      num.set(seg(l, 1.8, 2.3), '+' + Math.round(19 * eo(seg(l, 2.0, 3.4))) + '%');
-      fade(lab, l, 2.6, 3.1, 14);
+      O(at, 0.9 * sp);
+      show(tag, l, 0.9);
+      num.set(seg(l, 1.7, 2.3), '+' + Math.round(19 * eo(seg(l, 1.9, 3.4))) + '%');
+      show(lab, l, 2.4);
     };
   }
 
   /* =========================================================
-     논문 2 — 미세플라스틱
+     논문 — 미세플라스틱
      ========================================================= */
-  var AM1 = { x: 700, y: 352, s: 24 };    /* 확대해 들어갈 조각 */
-  var AM2 = { x: 640, y: 360, s: 128 };   /* 다음 장면의 같은 조각 */
+  var AM1 = { x: 660, y: 400, s: 40 };    /* 확대해 들어갈 조각 */
+  var AM2 = { x: 730, y: 438, s: 138 };   /* 다음 장면의 같은 조각 */
+  var FROT = 0.3;
 
-  function amAir(L, hud, ctx) {
-    var k;
-    var dB = dust(L.back, 36, 201, { a: 0.35 });
-    var farSky = skyline(L.back, 7, 760, 90, 260, '#0F2439');
-    var nearSky = skyline(L.mid, 23, 800, 60, 230, '#081522', P.hair, true);
-    var parts = [], pg = el('g', {}, L.mid), fg = el('g', {}, L.front);
-    for (k = 0; k < 58; k++) {
-      var type = k % 3, hot = k % 5 === 1, front = k % 7 === 3;
-      var g = el('g', {}, front ? fg : pg), shape, sz = 8 + rnd(k * 3 + 1) * 10;
-      if (type === 0) shape = el('circle', { r: f2(sz * 0.5), fill: '#8EA2B7' }, g);
-      else if (type === 1) shape = el('path', { d: fragD(sz * 0.8, rnd(k) * 6), fill: '#8EA2B7' }, g);
-      else shape = el('path', { d: 'M' + f2(-sz * 1.3) + ' 2Q0 ' + f2(-sz) + ' ' + f2(sz * 1.3) + ' -2', fill: 'none', stroke: '#8EA2B7', 'class': w(3), 'stroke-linecap': 'round' }, g);
-      var ret = null;
-      if (hot && type !== 0) {
-        var R = sz * 1.6 + 8;
-        ret = el('path', {
-          d: 'M' + (-R) + ' ' + (-R + 10) + 'V' + (-R) + 'H' + (-R + 10) + 'M' + (R - 10) + ' ' + (-R) + 'H' + R + 'V' + (-R + 10) +
-            'M' + R + ' ' + (R - 10) + 'V' + R + 'H' + (R - 10) + 'M' + (-R + 10) + ' ' + R + 'H' + (-R) + 'V' + (R - 10),
-          fill: 'none', stroke: P.teal, 'class': w(2)
-        }, g);
-      }
-      parts.push({ g: g, s: shape, ret: ret, type: type, hot: hot && type !== 0, x: rnd(k * 7 + 3) * (W + 160) - 80, y: 240 + rnd(k * 11 + 5) * 420, vx: 8 + rnd(k * 13) * 16, ph: rnd(k * 17) * 6.28, at: 1.2 + rnd(k * 19) * 2.0, rot: rnd(k * 23) * 360 });
+  /* 도시 한 겹: 앞면·옆면·창문을 각각 path 하나로 */
+  function city(parent, seed, base, h0, h1, front, side, win) {
+    var g = grp(parent), x = -160, k = 0, a = '', b = '', c = '';
+    function R(x, y, w, h) { return 'M' + f2(x) + ' ' + f2(y) + 'h' + f2(w) + 'v' + f2(h) + 'h' + f2(-w) + 'Z'; }
+    while (x < W + 160) {
+      var w = 54 + rnd(seed + k) * 62, h = h0 + Math.pow(rnd(seed + k * 3), 1.6) * (h1 - h0), sw = w * 0.26, y = base - h;
+      a += R(x, y, w, h + 700); b += R(x + w - sw, y, sw, h + 700);
+      if (rnd(seed + k * 5) > 0.55) { a += R(x + w * 0.2, y - h * 0.12, w * 0.5, h * 0.13); b += R(x + w * 0.56, y - h * 0.12, w * 0.14, h * 0.12); }
+      if (rnd(seed + k * 11) > 0.8) a += R(x + w * 0.42, y - h * 0.12 - 40, 3, 44);
+      if (win) for (var wy = y + 20; wy < base + 60; wy += 26) for (var wx = x + 9; wx < x + w - sw - 12; wx += 17) if (rnd(wx * 0.37 + wy * 0.11 + seed) > 0.62) c += R(wx, wy, 8, 11);
+      x += w + rnd(seed + k * 7) * 14; k++;
     }
-    /* 확대해 들어갈 조각 */
-    var focus = el('g', {}, L.mid);
-    var fShape = el('path', { d: fragD(AM1.s, 0.3), fill: 'rgba(79,195,217,.25)', stroke: P.teal, 'class': w(2) }, focus);
-    var fRet = el('circle', { r: AM1.s + 18, fill: 'none', stroke: P.teal, 'class': w(1), 'stroke-dasharray': '6 8' }, focus);
+    el('path', { d: a, fill: front }, g); el('path', { d: b, fill: side }, g);
+    return win ? el('path', { d: c, fill: P.lit }, g) : null;
+  }
+  /* 지평선 쪽 안개 */
+  function fog(parent, y, h, name) { return rect(parent, -200, y, W + 400, h, D[name]); }
 
-    var tag = el('g', {}, hud);
-    txt(tag, 64, 128, 'PM10', 76, { disp: true, w: 700 });
-    txt(tag, 64, 184, '도시 공기 속 미세먼지', 38, { fill: P.mute, w: 600 });
-    var leg = el('g', {}, hud);
-    el('rect', { x: 64, y: 762, width: 340, height: 72, rx: 36, fill: 'rgba(8,21,34,.82)', stroke: P.teal, 'stroke-width': 2 }, leg);
-    el('path', { d: fragD(15, 0.3), transform: 'translate(104,798)', fill: 'rgba(79,195,217,.3)', stroke: P.teal, 'stroke-width': 2 }, leg);
-    txt(leg, 134, 812, '플라스틱 조각', 40, { w: 700 });
-
+  function amAir(L, hud) {
+    var k, parts = [], back = grp(L.back);
+    D.lin('dusk', [[0, '#16354F'], [0.5, '#3F6E8B'], [0.82, '#93B1BD'], [1, '#B9C8C9']], { x2: 0, y2: 1 });
+    D.lin('fogA', [[0, '#A9C2CC', 0], [0.6, '#A9C2CC', 0.62], [1, '#A9C2CC', 0.75]], { x2: 0, y2: 1 });
+    D.lin('fogB', [[0, '#7FA2B4', 0], [0.7, '#7FA2B4', 0.5], [1, '#7FA2B4', 0.6]], { x2: 0, y2: 1 });
+    rect(back, -600, -400, W + 1200, H + 700, D.dusk);
+    city(back, 12, 800, 120, 330, '#7E9FB1', '#7093A7'); fog(back, 560, 360, 'fogA');
+    city(back, 41, 830, 90, 290, '#557A92', '#486C85'); fog(back, 640, 320, 'fogB');
+    city(L.mid, 23, 880, 80, 270, '#2C4E68', '#223F58'); fog(L.mid, 760, 260, 'fogB');
+    city(L.front, 90, 960, 90, 230, '#142C42', '#0F2337', true);
+    var pg = grp(L.mid), fg = grp(L.front);
+    for (k = 0; k < 46; k++) {
+      var pl = k % 4 === 1, near = k % 6 === 1, sz = (near ? 20 : 9) + rnd(k * 3 + 1) * (near ? 12 : 9), g = grp(near ? fg : pg), rot = rnd(k) * 6, t = pl ? (k % 8 === 1 ? 0 : 1) : k % 3;
+      var make = function (c, sp) { return t === 0 ? frag(g, sz, rot, c) : t === 1 ? fiber(g, sz * 1.7, sz * 0.34, c, 0.6 + rnd(k) * 0.6) : circ(g, 0, 0, sz * 0.62, sp); };
+      parts.push({ g: g, gr: make('#8DA0B1', D.sGrey), pl: pl ? make(TEAL, D.sTeal) : null, x: rnd(k * 7 + 3) * (W + 200), y: 230 + rnd(k * 11 + 5) * 440, v: (near ? 16 : 7) + rnd(k * 13) * 9, ph: rnd(k * 17) * 6.28, at: 1.5 + rnd(k * 19) * 1.3, a: rnd(k * 23) * 360 });
+    }
+    /* 이름표 자리는 비운다 */
+    parts.forEach(function (p) { if (p.x > 740 && p.x < 1270 && p.y > 250 && p.y < 410) p.y += 170; });
+    var fo = grp(L.mid), foG = frag(fo, AM1.s, FROT, '#8DA0B1'), foC = frag(fo, AM1.s, FROT, TEAL);
+    var tag = grp(hud);
+    txt(tag, pick2(56, 48), pick2(142, 176), 'PM10', pick2(104, 116), { w: 700, ls: '-0.03em' }); txt(tag, pick2(62, 54), pick2(200, 242), '도시 대기의 미세먼지', 40, { fill: SOFT });
+    var leg = grp(hud), ln = lead(leg); txt(leg, pick2(806, 592), pick2(344, 466), '미세플라스틱', pick2(48, 54), { w: 700 });
     return function (l, cam, d) {
-      var q, a;
-      dB(l); farSky(l); nearSky(l, 0.7);
-      for (q = 0; q < parts.length; q++) {
+      var grey = 1 - 0.45 * eio(seg(l, 1.4, 3));
+      for (var q = 0; q < parts.length; q++) {
         var p = parts[q];
-        var x = mod(p.x + l * p.vx, W + 160) - 80, y = p.y + Math.sin(l * 0.9 + p.ph) * 10;
-        T(p.g, 'translate(' + f2(x) + ',' + f2(y) + ') rotate(' + f2(p.rot + l * 14) + ')');
-        var on = p.hot ? eo(seg(l, p.at, p.at + 0.4)) : 0;
-        if (p.type === 2) A(p.s, 'stroke', on > 0.3 ? P.teal : '#8EA2B7');
-        else A(p.s, 'fill', on > 0.3 ? 'rgba(79,195,217,.55)' : '#8EA2B7');
-        O(p.s, p.hot ? 0.6 + 0.4 * on : 0.55);
-        if (p.ret) { O(p.ret, on); T(p.ret, 'rotate(' + f2(-(p.rot + l * 14)) + ') scale(' + f2(1.6 - 0.6 * on) + ')'); }
+        T(p.g, 'translate(' + f2(mod(p.x + l * p.v, W + 200) - 100) + ',' + f2(p.y + Math.sin(l * 0.8 + p.ph) * 9) + ') rotate(' + f2(p.a + l * 7) + ')');
+        if (p.pl) { var e = eio(seg(l, p.at, p.at + 0.7)); O(p.pl, e); O(p.gr, 0.8 * (1 - e)); } else O(p.gr, 0.8 * grey);
       }
-      a = eo(seg(l, 0.8, 1.3));
-      T(focus, 'translate(' + AM1.x + ',' + f2(AM1.y + Math.sin(l * 0.9) * 4) + ')');
-      O(fRet, a); T(fRet, 'rotate(' + f2(l * 30) + ')');
-      A(fShape, 'fill', 'rgba(79,195,217,' + f2(0.1 + 0.2 * a) + ')');
-      var hideE = 1 - seg(l, d - 0.85, d - 0.55);
-      O(tag, eo(seg(l, 0.3, 0.8)) * hideE); T(tag, 'translate(0,' + f2(14 * (1 - eo(seg(l, 0.3, 0.8)))) + ')');
-      O(leg, eo(seg(l, 2.4, 2.9)) * hideE);
+      var a = eio(seg(l, 1.2, 1.9));
+      T(fo, 'translate(' + AM1.x + ',' + f2(AM1.y + Math.sin(l * 0.8) * 4 * (1 - seg(l, d - 1.6, d - ZOUT))) + ')');
+      O(foC, a); O(foG, 1 - a);
+      var hide = 1 - seg(l, d - ZOUT, d - ZOUT + 0.35), c = scr(cam, AM1.x + 36, AM1.y - 22), e2 = eo(seg(l, 1.9, 2.6));
+      A(ln, 'd', 'M' + f2(c[0]) + ' ' + f2(c[1]) + 'L' + f2(lerp(c[0], pick2(792, 578), e2)) + ' ' + f2(lerp(c[1], pick2(330, 450), e2)));
+      O(leg, e2 * hide); O(tag, eo(seg(l, 0.3, 0.9)) * hide);
     };
   }
 
   function amLens(L, hud, ctx) {
-    var k;
-    var dB = dust(L.back, 40, 301, { a: 0.35 });
-    var F = AM2;
-    var glow = el('circle', { cx: F.x, cy: F.y, r: F.s * 0.9, fill: P.teal, filter: 'url(#' + ctx.glowId + ')' }, L.mid);
-    var part = el('g', { transform: 'translate(' + F.x + ',' + F.y + ')' }, L.mid);
-    var pid = ctx.id('f');
-    var pcp = el('clipPath', { id: pid }, ctx.defs);
-    el('path', { d: fragD(F.s, 0.3), transform: 'translate(' + F.x + ',' + F.y + ')' }, pcp);
-    var body = el('path', { d: fragD(F.s, 0.3), fill: 'rgba(79,195,217,.1)', stroke: P.teal, 'class': w(2) }, part);
-    /* SEM 질감과 EDX 점 */
-    var semG = el('g', { 'clip-path': 'url(#' + pid + ')' }, L.mid);
-    for (k = 0; k < 16; k++) {
-      var yy = F.y - F.s + k * 17;
-      el('path', { d: 'M' + (F.x - F.s - 20) + ' ' + yy + 'Q' + F.x + ' ' + (yy + 22 * Math.sin(k)) + ' ' + (F.x + F.s + 20) + ' ' + (yy + 8), fill: 'none', stroke: '#B8CCE0', 'class': w(1), opacity: 0.5 }, semG);
-    }
-    var edx = [];
-    for (k = 0; k < 26; k++) edx.push(el('circle', { cx: f2(F.x + (rnd(k * 3 + 1) - 0.5) * F.s * 1.6), cy: f2(F.y + (rnd(k * 5 + 2) - 0.5) * F.s * 1.5), r: 4, fill: k % 3 ? P.green : P.teal }, semG));
-    var scan = el('line', { x1: F.x - 200, x2: F.x + 200, stroke: P.teal, 'class': w(3) }, el('g', { 'clip-path': 'url(#' + pid + ')' }, L.mid));
-    /* 렌즈 세 개 */
-    var lens = [], from = [[-520, 0], [520, 40], [0, -560]], off = [[-14, 6], [14, -4], [0, 12]];
-    for (k = 0; k < 3; k++) {
-      var lg = el('g', {}, L.front);
-      var ring = el('g', {}, lg);
-      el('circle', { r: 196, fill: 'none', stroke: P.teal, 'class': w(2) }, ring);
-      el('circle', { r: 210, fill: 'none', stroke: P.hair, 'class': w(1) }, ring);
-      var tk = '';
-      for (var q = 0; q < 36; q++) {
-        var an = q * 10 * Math.PI / 180, r0 = q % 3 ? 200 : 192;
-        tk += 'M' + f2(Math.cos(an) * r0) + ' ' + f2(Math.sin(an) * r0) + 'L' + f2(Math.cos(an) * 210) + ' ' + f2(Math.sin(an) * 210);
-      }
-      el('path', { d: tk, stroke: P.teal, 'class': w(1), opacity: 0.7 }, ring);
-      lens.push({ g: lg, ring: ring, fx: from[k][0], fy: from[k][1], ox: off[k][0], oy: off[k][1], at: 0.9 + k * 1.15 });
-    }
-    /* HUD: 기법 목록 */
-    var names = ['형광 현미경', '라만 분광', 'SEM/EDX'], items = [];
-    for (k = 0; k < 3; k++) {
-      var ig = el('g', {}, hud);
-      var bar = el('rect', { x: 64, y: 196 + k * 96, width: 6, height: 52, rx: 3, fill: P.teal }, ig);
-      var tt = txt(ig, 90, 238 + k * 96, names[k], 44, { w: 700, disp: k === 2 });
-      items.push({ g: ig, bar: bar, t: tt, at: 0.9 + k * 1.15 });
-    }
-    var tag = el('g', {}, hud);
-    txt(tag, 64, 128, '단일 입자 분석', 38, { fill: P.mute, w: 600 });
-    /* 스펙트럼 */
-    var spec = el('g', {}, hud);
-    el('line', { x1: 120, y1: 820, x2: 1080, y2: 820, stroke: P.dim, 'stroke-width': 2 }, spec);
-    var sd = '', N = 160;
+    var F = AM2, k, mv = motes(L.back, 12, 301), g = grp(L.mid), TOP = 226;
+    D.lin('cone', [[0, '#7FB6FF', 0.75], [1, '#7FB6FF', 0.08]], { x2: 0, y2: 1 });
+    D.lin('barrel', [[0, '#22384C'], [0.2, '#8FA5B8'], [0.36, '#E3EBF2'], [0.58, '#8499AD'], [1, '#1D3144']]);
+    D.lin('barrelD', [[0, '#0E1C2A'], [0.22, '#4B6176'], [0.38, '#93A7B8'], [0.6, '#3F5468'], [1, '#0B1824']]);
+    D.lin('plate', [[0, '#5C7C96'], [0.5, '#A9C3D6'], [1, '#48677F']]);
+    D.rad('fluo', [[0, '#8CF0E4', 0.75], [0.5, '#4FD3D0', 0.3], [1, '#4FD3D0', 0]]);
+    D.rad('laser', [[0, '#F2FFE8', 1], [0.3, '#9BEB7A', 0.8], [1, '#9BEB7A', 0]]);
+    D.lin('specF', [[0, TEAL, 0.5], [1, TEAL, 0]], { x2: 0, y2: 1 });
+    /* 시료 받침 */
+    ell(g, F.x, 636, 330, 66, D.shade);
+    ell(g, F.x, 612, 262, 46, '#1C3448'); ell(g, F.x, 602, 262, 46, D.plate); ell(g, F.x, 602, 244, 40, '#6F90A8');
+    ell(g, F.x + 14, 600, 150, 24, D.shade);
+    var glow = circ(g, F.x, F.y, 270, D.fluo);
+    var bodyG = el('g', { transform: 'translate(' + F.x + ',' + F.y + ')' }, g);
+    frag(bodyG, F.s, FROT, TEAL);
+    var fl = frag(bodyG, F.s, FROT, '#7DF2DF'), em = frag(bodyG, F.s, FROT, '#A3ADB6');
+    /* 전자현미경 표면 질감 */
+    var cid = ctx.id('f'); el('path', { d: fragD(F.s, FROT) }, el('clipPath', { id: cid }, ctx.defs));
+    var tx = el('g', { 'clip-path': 'url(#' + cid + ')' }, em);
+    for (k = 0; k < 46; k++) { var px = (rnd(k * 3 + 1) - 0.5) * 270, py = (rnd(k * 5 + 2) - 0.5) * 250, pr = 3 + rnd(k * 7) * 9; ell(tx, px, py, pr * 1.3, pr, '#2B343C').setAttribute('opacity', 0.35); ell(tx, px - 1.5, py - 2, pr * 1.1, pr * 0.7, '#D6DDE2').setAttribute('opacity', 0.3); }
+    /* 빛: 넓은 여기광, 가는 레이저, 훑는 전자선 */
+    var cone = el('path', { d: 'M' + (F.x - 34) + ' ' + TOP + 'H' + (F.x + 34) + 'L' + (F.x + 128) + ' 470H' + (F.x - 128) + 'Z', fill: D.cone }, g);
+    var las = grp(g); rect(las, F.x - 8, TOP, 16, 176, '#9BEB7A', 0.28); rect(las, F.x - 2.5, TOP, 5, 176, '#EFFFE6'); var spot = circ(las, F.x, 402, 34, D.laser);
+    var ele = el('path', { fill: '#DDE8F2', opacity: 0.5 }, g);
+    /* 대물렌즈 통 셋: 차례로 내려온다 */
+    var brl = ['barrel', 'barrel', 'barrelD'].map(function (n, i) {
+      var b = grp(g), x = F.x, w = i === 2 ? 118 : 96;
+      el('path', { d: 'M' + (x - w) + ' -260V96Q' + (x - w) + ' 112 ' + (x - w + 14) + ' 112H' + (x + w - 14) + 'Q' + (x + w) + ' 112 ' + (x + w) + ' 96V-260Z', fill: D[n] }, b);
+      el('path', { d: 'M' + (x - w * 0.8) + ' 112H' + (x + w * 0.8) + 'L' + (x + 46) + ' ' + (TOP - 8) + 'H' + (x - 46) + 'Z', fill: D[n] }, b);
+      rect(b, x - w, 62, w * 2, 12, i === 0 ? '#4C8FE0' : i === 1 ? '#7CCB5C' : '#C4D1DC', 0.9); rect(b, x - w, 28, w * 2, 4, '#0B1826', 0.45);
+      ell(b, x, TOP - 8, 46, 9, '#0E1C2A'); ell(b, x, TOP - 8, 32, 6, i === 2 ? '#5D7387' : '#9CCBE8');
+      return b;
+    });
+    var names = ['형광 현미경', '라만 분광', '전자현미경'], AT = [0.5, 1.75, 3.1], its = names.map(function (n, i) {
+      var t = grp(hud), bar = el('rect', { x: 62, y: pick2(296, 330) + i * 86, width: 5, height: 44, rx: 2.5, fill: TEAL }, t);
+      return { g: t, bar: bar, t: txt(t, 86, pick2(334, 368) + i * 86, n, 46, { w: 700 }) };
+    });
+    var tag = grp(hud); txt(tag, pick2(60, 52), pick2(104, 116), '단일 입자 분석', 50, { w: 700 });
+    /* 스펙트럼: 부드러운 봉우리 */
+    var sp = grp(hud), sd = '', N = 200, X0 = pick2(70, 54), X1 = pick2(1130, 946), SB = pick2(852, 1128);
     for (k = 0; k <= N; k++) {
-      var xx = k / N, v = 0.06 + 0.04 * Math.sin(xx * 40);
-      v += 0.75 * Math.exp(-Math.pow((xx - 0.22) / 0.012, 2)) + 0.45 * Math.exp(-Math.pow((xx - 0.47) / 0.016, 2)) +
-        0.95 * Math.exp(-Math.pow((xx - 0.63) / 0.01, 2)) + 0.35 * Math.exp(-Math.pow((xx - 0.81) / 0.02, 2));
-      sd += (k ? 'L' : 'M') + f2(120 + xx * 960) + ' ' + f2(812 - v * 150);
+      var u = k / N, v = 0.05;
+      [[0.2, 0.012, 0.7], [0.27, 0.014, 0.3], [0.46, 0.016, 0.45], [0.63, 0.011, 1], [0.69, 0.014, 0.36], [0.83, 0.02, 0.34]].forEach(function (a) { v += a[2] * Math.exp(-Math.pow((u - a[0]) / a[1], 2)); });
+      sd += (k ? 'L' : 'M') + f2(lerp(X0, X1, u)) + ' ' + f2(SB - v * 132);
     }
-    var curve = el('path', { d: sd, fill: 'none', stroke: P.teal, 'stroke-width': 3, 'stroke-linejoin': 'round', pathLength: 1, 'stroke-dasharray': '1 1' }, spec);
-    var specL = txt(spec, 1080, 640, '라만 스펙트럼', 38, { anchor: 'end', fill: P.mute, w: 600 });
-
+    var cid2 = ctx.id('s'), cr = rect(el('clipPath', { id: cid2 }, ctx.defs), X0, SB - 200, 0, 250, '#fff'), sc = el('g', { 'clip-path': 'url(#' + cid2 + ')' }, sp);
+    el('path', { d: sd + 'V' + SB + 'H' + X0 + 'Z', fill: D.specF }, sc); el('path', { d: sd, fill: 'none', stroke: TEAL, 'stroke-width': 3.5, 'stroke-linejoin': 'round' }, sc);
+    rect(sp, X0, SB, X1 - X0, 2, '#5B7690');
+    txt(sp, X0, SB - 144, '라만 스펙트럼', 34, { fill: P.sub });
     return function (l) {
-      var q, e, a;
-      dB(l);
-      T(part, 'translate(' + F.x + ',' + F.y + ') rotate(' + f2(Math.sin(l * 0.6) * 3) + ')');
-      var fluo = eo(seg(l, 1.1, 1.8)), sem = eo(seg(l, 3.3, 4.0));
-      O(glow, (0.3 + 0.08 * Math.sin(l * 3)) * fluo * (1 - 0.7 * sem));
-      A(body, 'fill', sem > 0.5 ? 'rgba(184,204,224,' + f2(0.08 + 0.1 * sem) + ')' : 'rgba(79,195,217,' + f2(0.1 + 0.4 * fluo) + ')');
-      A(body, 'stroke', sem > 0.5 ? P.ink : P.teal);
-      O(semG, sem);
-      for (q = 0; q < edx.length; q++) O(edx[q], seg(l, 3.6 + q * 0.03, 3.8 + q * 0.03) * (0.6 + 0.4 * Math.sin(l * 4 + q)));
-      /* 라만 스캔선 */
-      a = mod(l - 2.1, 1.1) / 1.1;
-      var sy = F.y - F.s + a * F.s * 2;
-      A(scan, 'y1', sy); A(scan, 'y2', sy);
-      O(scan, l > 2.1 ? 0.9 * Math.sin(Math.PI * a) * (1 - 0.6 * sem) : 0);
-      for (q = 0; q < lens.length; q++) {
-        var ln = lens[q];
-        e = eio(seg(l, ln.at, ln.at + 0.6));
-        T(ln.g, 'translate(' + f2(F.x + ln.ox + ln.fx * (1 - e)) + ',' + f2(F.y + ln.oy + ln.fy * (1 - e)) + ')');
-        O(ln.g, seg(l, ln.at, ln.at + 0.2) * (q === 2 || l < lens[q + 1].at + 0.6 ? 1 : 0.4));
-        T(ln.ring, 'rotate(' + f2(l * (q % 2 ? -12 : 12)) + ')');
+      mv(l);
+      var p = [], i;
+      for (i = 0; i < 3; i++) {
+        p[i] = eio(seg(l, AT[i], AT[i] + 0.75)) * (i < 2 ? 1 - eio(seg(l, AT[i + 1] - 0.1, AT[i + 1] + 0.5)) : 1);
+        T(brl[i], 'translate(0,' + f2(-370 * (1 - p[i])) + ')'); vis(brl[i], p[i] > 0.01);
+        var on = l >= AT[i] && (i === 2 || l < AT[i + 1]);
+        A(its[i].t, 'fill', on ? P.text : '#8FA5B9'); O(its[i].bar, on ? 1 : 0); O(its[i].g, seg(l, 0.3, 0.8));
       }
-      for (q = 0; q < items.length; q++) {
-        var it = items[q], act = l >= it.at && (q === 2 || l < items[q + 1].at);
-        O(it.g, seg(l, 0.5, 0.9));
-        A(it.t, 'fill', act ? P.teal : l >= it.at ? P.ink : P.dim);
-        O(it.bar, act ? 1 : 0);
-      }
-      fade(tag, l, 0.4, 0.9, 12);
-      A(curve, 'stroke-dashoffset', 1 - eio(seg(l, 2.2, 3.3)));
-      O(spec, seg(l, 2.0, 2.3));
-      O(specL, seg(l, 2.3, 2.7));
+      var lit = p.map(function (v2) { return seg(v2, 0.75, 1); });
+      T(bodyG, 'translate(' + F.x + ',' + F.y + ') rotate(' + f2(Math.sin(l * 0.6) * 2 * seg(l, 0.3, 1.2)) + ')');
+      O(cone, lit[0]); O(fl, 0.85 * lit[0]); O(glow, lit[0] * (0.9 + 0.1 * Math.sin(l * 3)));
+      O(las, lit[1]); A(spot, 'r', 34 + 4 * Math.sin(l * 9));
+      O(em, eio(seg(l, AT[2] + 0.35, AT[2] + 1)));
+      var sx = F.x + 96 * Math.sin(l * 3.4), sy = 440 + 30 * Math.sin(l * 1.3);
+      A(ele, 'd', 'M' + (F.x - 4) + ' ' + TOP + 'H' + (F.x + 4) + 'L' + f2(sx + 9) + ' ' + f2(sy) + 'H' + f2(sx - 9) + 'Z'); O(ele, 0.5 * lit[2]);
+      show(tag, l, 0.3);
+      O(sp, eo(seg(l, 1.9, 2.4))); A(cr, 'width', (X1 - X0) * smooth(seg(l, 2.1, 3.5)));
     };
   }
 
-  function amNight(L, hud, ctx) {
-    var k;
-    var sky = el('rect', { x: -200, y: -200, width: W + 400, height: H + 400 }, L.back);
-    var stars = [], sg = el('g', { fill: P.ink }, L.back);
-    for (k = 0; k < 50; k++) stars.push({ n: el('circle', { cx: f2(rnd(k * 3 + 1) * W), cy: f2(40 + rnd(k * 5 + 7) * 420), r: f2(0.8 + rnd(k * 7) * 1.6) }, sg), ph: rnd(k * 9) * 6.28 });
-    var sun = el('circle', { r: 44, fill: '#E9DDB8' }, L.back);
-    var moon = el('g', {}, L.back);
-    var mid = ctx.id('m');
-    var mm = el('mask', { id: mid }, ctx.defs);
-    el('rect', { x: -60, y: -60, width: 120, height: 120, fill: '#fff' }, mm);
-    el('circle', { cx: 18, cy: -12, r: 36, fill: '#000' }, mm);
-    el('circle', { r: 40, fill: '#DCE7F2', mask: 'url(#' + mid + ')' }, moon);
-    var farSky = skyline(L.back, 51, 770, 80, 230, '#0C1F33');
-    var ground = 800;
-    var ceil = el('line', { x1: -100, x2: W + 100, stroke: P.teal, 'class': w(2), 'stroke-dasharray': '14 12' }, L.mid);
-    var nearSky = skyline(L.mid, 63, 830, 40, 150, '#06111C', P.hair, true);
-    var parts = [], pg = el('g', {}, L.mid);
+  function amNight(L, hud) {
+    var k, B = L.back, GROUND = 850;
+    D.lin('dayS', [[0, '#235479'], [0.55, '#5E91AE'], [1, '#C3D2D3']], { x2: 0, y2: 1 });
+    D.lin('ngtS', [[0, '#050C17'], [0.55, '#10243A'], [1, '#2C4A66']], { x2: 0, y2: 1 });
+    D.rad('sunG', [[0, '#FFFBEE', 1], [0.24, '#FFF3D0', 1], [0.27, '#FFE9B8', 0.55], [0.5, '#FFE3AC', 0.2], [1, '#FFE0A0', 0]]);
+    D.rad('moonG', [[0, '#C9D9E8', 0.34], [1, '#C9D9E8', 0]]);
+    D.lin('dkG', [[0, '#071320', 0], [0.3, '#071320', 1], [1, '#071320', 1]], { x2: 0, y2: 1 });
+    D.lin('mixL', [[0, '#A8DCE6', 0], [0.12, '#A8DCE6', 0.34], [1, '#A8DCE6', 0.12]], { x2: 0, y2: 1 });
+    rect(B, -300, -400, W + 600, H + 500, D.dayS); var ngt = rect(B, -300, -400, W + 600, H + 500, D.ngtS);
+    var stars = grp(B);
+    for (k = 0; k < 60; k++) O(circ(stars, rnd(k * 3 + 1) * W, rnd(k * 5 + 7) * 760 - 240, 0.7 + rnd(k * 7) * 1.4, P.text), 0.25 + rnd(k * 9) * 0.7);
+    var sun = circ(B, 0, 0, 190, D.sunG), moon = grp(B);
+    circ(moon, 0, 0, 170, D.moonG); circ(moon, 0, 0, 56, D.sMoon);
+    [[-16, -14, 11], [14, 6, 8], [-8, 20, 9], [22, -20, 6]].forEach(function (a) { O(ell(moon, a[0], a[1], a[2], a[2] * 0.85, '#8C98A2'), 0.4); });
+    city(B, 51, 850, 90, 290, '#6D93AA', '#5F859D'); fog(B, 600, 360, 'fogA');
+    city(L.mid, 77, 880, 80, 240, '#41657F', '#355771');
+    var lay = rect(L.mid, -200, 500, W + 400, 500, D.mixL);
+    var parts = [], pg = grp(L.mid);
     for (k = 0; k < 80; k++) {
-      parts.push({ n: el('circle', { r: f2(3 + rnd(k * 3 + 2) * 3.5), fill: P.teal }, pg), u: 0.04 + rnd(k * 5 + 1) * 0.92, x: rnd(k * 7 + 4) * (W + 80) - 40, vx: 6 + rnd(k * 11) * 12, ph: rnd(k * 13) * 6.28, extra: k >= 50, at: 2.4 + (k - 50) * 0.04 });
+      var n = circ(pg, 0, 0, 5 + rnd(k * 3 + 2) * 6.5, D.sTeal);
+      parts.push({ n: n, u: 0.05 + rnd(k * 5 + 1) * 0.92, x: rnd(k * 7 + 4) * (W + 80), v: 5 + rnd(k * 11) * 9, ph: rnd(k * 13) * 6.28, x2: k >= 50, at: 2.5 + (k - 50) * 0.035 });
     }
-
-    var n1 = BigNum(ctx, hud, 56, 206, 150, { fill: P.ink });
-    var u1 = el('g', {}, hud);
-    txt(u1, 64, 266, '공기 1㎥당 평균, 개', 38, { fill: P.mute, w: 600 });
-    var n2 = BigNum(ctx, hud, 56, 426, 150, { fill: P.teal });
-    var u2 = el('g', {}, hud);
-    txt(u2, 64, 486, '밤, 낮보다', 38, { fill: P.mute, w: 600 });
-    var ceilL = el('g', {}, hud);
-    var ceilT = txt(ceilL, 1140, 0, '혼합층', 38, { anchor: 'end', fill: P.teal, w: 700 });
-    var dn = el('g', {}, hud);
-    var dayT = txt(dn, 1140, 96, '낮', 48, { anchor: 'end', w: 800 });
-    var nightT = txt(dn, 1140, 96, '밤', 48, { anchor: 'end', w: 800 });
-
-    function mix(a, b, p) {
-      var x = parseInt(a.slice(1), 16), y = parseInt(b.slice(1), 16), out = '#';
-      for (var s = 16; s >= 0; s -= 8) {
-        var v = Math.round(lerp((x >> s) & 255, (y >> s) & 255, p));
-        out += (v < 16 ? '0' : '') + v.toString(16);
-      }
-      return out;
-    }
-
+    var dkM = rect(L.mid, -200, 380, W + 400, 900, D.dkG);
+    var win = city(L.front, 63, 960, 80, 200, '#1A3449', '#132A3E', true);
+    /* 어둠 덮개는 입자보다 뒤에 둔다 */
+    L.mid.insertBefore(dkM, lay);
+    var n1 = big(hud, pick2(54, 46), pick2(158, 180), 118, {}), u1 = grp(hud); txt(u1, pick2(62, 54), pick2(222, 248), '공기 1㎥당 평균 개수', 38, { fill: '#E2EAF1' });
+    var n2 = big(hud, pick2(54, 46), pick2(380, 428), 118, { fill: '#8BE0F0' }), u2 = grp(hud); txt(u2, pick2(62, 54), pick2(440, 494), '주간 대비 야간 농도', 38, { fill: '#E2EAF1' });
+    var dn = grp(hud), dT = txt(dn, pick2(1140, 950), pick2(398, 640), '주간', 46, { anchor: 'end', w: 700 }), nT = txt(dn, pick2(1140, 950), pick2(398, 640), '야간', 46, { anchor: 'end', w: 700 });
+    var ce = grp(hud), ceT = txt(ce, pick2(1140, 950), 0, '대기 혼합층', 38, { anchor: 'end', fill: '#E2EAF1' });
     return function (l, cam) {
-      var q;
-      var night = eio(seg(l, 1.8, 3.2));
-      A(sky, 'fill', mix('#183B58', '#060E18', night));
-      for (q = 0; q < stars.length; q++) O(stars[q].n, night * (0.35 + 0.45 * (0.5 + 0.5 * Math.sin(l * 2 + stars[q].ph))));
-      var sp = eio(seg(l, 1.4, 2.8));
-      A(sun, 'cx', lerp(960, 1080, sp)); A(sun, 'cy', lerp(190, 860, sp));
-      var mp = eo(seg(l, 2.4, 3.8));
-      T(moon, 'translate(' + f2(lerp(860, 980, mp)) + ',' + f2(lerp(880, 210, mp)) + ')');
-      farSky(l); nearSky(l, 0.3 + 0.7 * night);
-      var cy = lerp(500, 612, eio(seg(l, 2.3, 3.5)));
-      A(ceil, 'y1', cy); A(ceil, 'y2', cy); A(ceil, 'stroke-dashoffset', -l * 20);
-      O(ceil, eo(seg(l, 0.4, 0.9)));
+      var nt = eio(seg(l, 1.6, 3.3)), q;
+      O(ngt, nt); O(stars, nt); O(dkM, 0.5 * nt); O(win, 0.12 + 0.8 * nt);
+      T(sun, 'translate(' + f2(lerp(930, 1010, nt)) + ',' + f2(lerp(230, 900, eio(seg(l, 1.2, 2.9)))) + ')'); O(sun, 1 - seg(l, 2.2, 2.9));
+      T(moon, 'translate(' + f2(lerp(850, 930, eo(seg(l, 2.0, 3.8)))) + ',' + f2(lerp(760, 226, eo(seg(l, 2.0, 3.8)))) + ')'); O(moon, seg(l, 2.0, 2.8));
+      var cy = lerp(500, 606, eio(seg(l, 2.1, 3.5)));
+      A(lay, 'y', cy); O(lay, eo(seg(l, 0.3, 1)) * (1 - 0.45 * nt));
       for (q = 0; q < parts.length; q++) {
         var p = parts[q];
-        var x = mod(p.x + l * p.vx, W + 80) - 40;
-        var y = ground - p.u * (ground - cy - 8) + Math.sin(l * 1.2 + p.ph) * 6;
-        A(p.n, 'cx', f2(x)); A(p.n, 'cy', f2(y));
-        O(p.n, (p.extra ? eo(seg(l, p.at, p.at + 0.4)) : seg(l, 0.2 + q * 0.008, 0.6 + q * 0.008)) * 0.85);
+        T(p.n, 'translate(' + f2(mod(p.x + l * p.v, W + 80) - 40) + ',' + f2(GROUND - p.u * (GROUND - cy - 26) + Math.sin(l * 1.1 + p.ph) * 5) + ')');
+        O(p.n, p.x2 ? eo(seg(l, p.at, p.at + 0.6)) : seg(l, 0.1 + q * 0.01, 0.6 + q * 0.01));
       }
-      n1.set(seg(l, 0.6, 1.1), comma(Math.round(1300 * eo(seg(l, 0.7, 1.9)) / 10) * 10));
-      fade(u1, l, 1.2, 1.6, 12);
-      n2.set(seg(l, 2.8, 3.3), '+' + Math.round(60 * eo(seg(l, 2.9, 3.9))) + '%');
-      fade(u2, l, 3.3, 3.8, 12);
-      var cp = scr(cam, 0, cy);
-      A(ceilT, 'y', f2(cp[1] - 16));
-      O(ceilL, eo(seg(l, 0.6, 1.1)));
-      O(dayT, 1 - night); O(nightT, night);
+      n1.set(seg(l, 0.4, 1), '약 ' + comma(Math.round(1300 * (0.6 + 0.4 * eo(seg(l, 0.5, 1.7))) / 10) * 10) + '개'); show(u1, l, 0.8);
+      n2.set(seg(l, 2.5, 3.1), '약 +' + Math.round(60 * eo(seg(l, 2.6, 3.8))) + '%'); show(u2, l, 2.9);
+      A(ceT, 'y', scr(cam, 0, cy)[1] - 14); O(ce, eo(seg(l, 0.6, 1.2)));
+      O(dT, 1 - seg(nt, 0.2, 0.5)); O(nT, seg(nt, 0.5, 0.8));
     };
   }
 
   function amSize(L, hud, ctx) {
-    var k;
-    var dB = dust(L.back, 30, 401, { a: 0.3 });
-    var streaks = [], stG = el('g', { stroke: P.teal, 'stroke-linecap': 'round' }, L.back);
-    for (k = 0; k < 9; k++) streaks.push({ n: el('line', { x1: 0, x2: 90 + rnd(k) * 80, y1: 0, y2: 0, 'class': w(2) }, stG), y: 90 + rnd(k * 3 + 1) * 260, ph: rnd(k * 5) * 1400, v: 160 + rnd(k * 7) * 120 });
-    var AX = 690, X25 = 440, X10 = 880;
-    var zoneA = el('rect', { x: 90, y: 340, width: X10 - 90, height: AX - 340, fill: 'rgba(79,195,217,.07)' }, L.mid);
-    var zoneB = el('rect', { x: 90, y: 340, width: X25 - 90, height: AX - 340, fill: 'rgba(107,160,58,.09)' }, L.mid);
-    el('line', { x1: 90, y1: AX, x2: 1110, y2: AX, stroke: P.line, 'class': w(2) }, L.mid);
-    var g25 = el('line', { x1: X25, x2: X25, y1: 330, y2: AX + 10, stroke: P.green, 'class': w(2), 'stroke-dasharray': '8 8' }, L.mid);
-    var g10 = el('line', { x1: X10, x2: X10, y1: 330, y2: AX + 10, stroke: P.teal, 'class': w(2), 'stroke-dasharray': '8 8' }, L.mid);
-    /* 입자 40개: 16개는 2.5 ㎛ 아래, 22개는 2.5–10 ㎛, 2개는 10 ㎛ 위 (40% / 95%) */
-    var parts = [], pg = el('g', {}, L.mid);
+    /* 가로축: 2.5㎛ = 440, 10㎛ = 880. 곡선 아래 넓이의 40%가 440 왼쪽, 95%가 880 왼쪽 */
+    var AX = 752, X25 = 440, X10 = 880, M = 498.7, SD = 231.8, HM = pick2(292, 430), k, mv = motes(L.back, 12, 401);
+    function hgt(x) { return HM * Math.exp(-Math.pow((x - M) / SD, 2) / 2); }
+    D.lin('arG', [[0, P.green, 0.62], [1, P.green, 0.14]], { x2: 0, y2: 1 });
+    D.lin('arT', [[0, TEAL, 0.55], [1, TEAL, 0.1]], { x2: 0, y2: 1 });
+    D.lin('arN', [[0, '#8DA0B1', 0.4], [1, '#8DA0B1', 0.08]], { x2: 0, y2: 1 });
+    function area(x0, x1) { var d = 'M' + x0 + ' ' + AX; for (var x = x0; x <= x1; x += 10) d += 'L' + x + ' ' + f2(AX - hgt(x)); return d + 'L' + x1 + ' ' + AX + 'Z'; }
+    var g = grp(L.mid), cid = ctx.id('z'), cr = rect(el('clipPath', { id: cid }, ctx.defs), -100, 0, 0, H, '#fff'), ag = el('g', { 'clip-path': 'url(#' + cid + ')' }, g);
+    ell(g, 600, AX + 14, 640, 34, D.shade);
+    var full = el('path', { d: area(-60, 1260), fill: D.arN }, ag), aT = el('path', { d: area(X25, X10), fill: D.arT }, ag), aG = el('path', { d: area(-60, X25), fill: D.arG }, ag);
+    var cd = area(-60, 1260).replace(/^M[^L]+L/, 'M').replace(/L1260 752Z$/, '');
+    el('path', { d: cd, fill: 'none', stroke: '#DCEBF3', 'stroke-width': 4, 'stroke-linejoin': 'round' }, ag);
+    rect(g, -100, AX, W + 200, 3, '#5B7690');
+    /* 입자 40개: 2.5㎛ 아래 16개, 2.5–10㎛ 22개, 그 위 2개 (40% / 95%). 곡선 아래 빈자리에 놓는다 */
+    var put = [], parts = [], pg = grp(g);
     for (k = 0; k < 40; k++) {
-      var tx, zone = k < 16 ? 0 : k < 38 ? 1 : 2;
-      if (zone === 0) tx = 116 + (k / 15) * 296;
-      else if (zone === 1) tx = 470 + ((k - 16) / 21) * 380;
-      else tx = 950 + (k - 38) * 100;
-      var r = zone === 0 ? 4 + (k / 15) * 5 : zone === 1 ? 9 + ((k - 16) / 21) * 9 : 22 + (k - 38) * 4;
-      var row = zone === 2 ? 0 : k % 2;
-      var ty = AX - r - 8 - row * 44 - (zone === 1 ? (k % 4 > 1 ? 88 : 0) : 0);
-      var shape = k % 3 === 1 ? el('path', { d: fragD(r, rnd(k) * 6), fill: zone === 0 ? 'rgba(107,160,58,.7)' : 'rgba(79,195,217,.6)', stroke: zone === 0 ? P.green : P.teal, 'class': w(1) }, pg)
-        : el('circle', { r: f2(r), fill: zone === 0 ? 'rgba(107,160,58,.7)' : zone === 1 ? 'rgba(79,195,217,.6)' : 'rgba(184,204,224,.35)', stroke: zone === 0 ? P.green : zone === 1 ? P.teal : P.line, 'class': w(1) }, pg);
-      parts.push({ n: shape, tx: tx, ty: ty, sx: 120 + rnd(k * 3 + 9) * 960, sy: 60 + rnd(k * 5 + 3) * 220, at: 0.5 + rnd(k * 7 + 1) * 1.2, ph: rnd(k * 11) * 6.28 });
-    }
-    var brA = el('path', { d: 'M90 330V316H' + X10 + 'V330', fill: 'none', stroke: P.teal, 'class': w(3) }, L.mid);
-    var brB = el('path', { d: 'M90 330V300H' + X25 + 'V330', fill: 'none', stroke: P.green, 'class': w(3) }, L.mid);
-
-    var axL = el('g', {}, hud);
-    txt(axL, X25, 752, '2.5 ㎛', 42, { anchor: 'middle', disp: true, fill: P.ink });
-    txt(axL, X10, 752, '10 ㎛', 42, { anchor: 'middle', disp: true, fill: P.ink });
-    txt(axL, 90, 820, '작은 입자', 36, { fill: P.mute, w: 600 });
-    txt(axL, 1110, 820, '큰 입자', 36, { anchor: 'end', fill: P.mute, w: 600 });
-    var n95 = BigNum(ctx, hud, 492, 212, 150, { fill: P.teal });
-    var l95 = el('g', {}, hud);
-    txt(l95, 500, 268, '10 ㎛보다 작음', 36, { fill: P.mute, w: 600 });
-    var n40 = BigNum(ctx, hud, 82, 212, 150, { fill: P.green });
-    var l40 = el('g', {}, hud);
-    txt(l40, 90, 268, '2.5 ㎛보다 작음', 36, { fill: P.mute, w: 600 });
-
-    return function (l, cam) {
-      var q, e;
-      dB(l);
-      for (q = 0; q < streaks.length; q++) {
-        var s = streaks[q], x = mod(s.ph + l * s.v, 1500) - 200;
-        T(s.n, 'translate(' + f2(x) + ',' + f2(s.y) + ')');
-        O(s.n, 0.25 * Math.sin(Math.PI * clamp((x + 200) / 1500, 0, 1)));
+      var z = k < 16 ? 0 : k < 38 ? 1 : 2, best = null, bs = -1e9;
+      for (var q = 0; q < 60; q++) {
+        var s = k * 61 + q, x = z === 0 ? 44 + rnd(s) * 372 : z === 1 ? 474 + rnd(s) * 372 : k === 38 ? 944 : 1058, r = 8 + Math.pow(clamp(x / 1100, 0, 1), 1.5) * 30, top = hgt(x) - r - 12;
+        if (z < 2 && top < r + 6) continue;
+        var y = z === 2 ? r + 4 : r + 6 + rnd(s + 7000) * (top - r - 6), m = 1e9;
+        put.forEach(function (o) { m = Math.min(m, Math.sqrt(Math.pow(o.x - x, 2) + Math.pow(o.y - y, 2)) - o.r - r); });
+        if (m > bs) { bs = m; best = { x: x, y: y, r: r }; }
       }
-      for (q = 0; q < parts.length; q++) {
-        var p = parts[q];
-        e = eio(seg(l, p.at, p.at + 1.0));
-        var jx = Math.sin(l * 2 + p.ph) * 2 * e + Math.sin(l * 0.8 + p.ph) * 14 * (1 - e);
-        T(p.n, 'translate(' + f2(lerp(p.sx, p.tx, e) + jx) + ',' + f2(lerp(p.sy, p.ty, e) + Math.cos(l * 1.7 + p.ph) * 2) + ')');
-        O(p.n, seg(l, 0.1, 0.5));
-      }
-      O(axL, eo(seg(l, 0.3, 0.8)));
-      var a = eo(seg(l, 2.0, 2.6)), b = eo(seg(l, 2.7, 3.3));
-      O(zoneA, a); O(brA, a); O(g10, 0.5 + 0.5 * a);
-      O(zoneB, b); O(brB, b); O(g25, 0.5 + 0.5 * b);
-      n95.set(seg(l, 2.1, 2.6), Math.round(95 * eo(seg(l, 2.2, 3.1))) + '%');
-      fade(l95, l, 2.6, 3.0, 10);
-      n40.set(seg(l, 2.8, 3.3), Math.round(40 * eo(seg(l, 2.9, 3.8))) + '%');
-      fade(l40, l, 3.3, 3.7, 10);
-    };
-  }
-
-  /* =========================================================
-     논문 0 — VOC 추적 (Atmospheric Environment 369, 121807)
-     화면의 지도·막대는 개념도: 단지 모양·경로·농도·막대 높이는 실제 측정값이 아니다.
-     강조색은 연두(+하늘색 조금). 주황은 고농도 표현에만. 경보색·사이렌·조준 그림 없음.
-     ========================================================= */
-  var V = { lime: '#A8D65C', sky: '#7DB8F0', hot: '#F2A33A', road: '#0C1D2F', roof: '#15304A', roofL: '#24435F' };
-  var VG = { X0: -190, PX: 150, Y0: -160, PY: 128, RW: 26 };
-  /* 추상 블록(위에서 본 지붕) — 세 장면이 같은 배치를 써서 전환이 끊기지 않는다 */
-  var VBLK = (function () {
-    var out = [], c, r, gap = 7;
-    for (c = 0; c < 12; c++) for (r = 0; r < 11; r++) {
-      var x = VG.X0 + c * VG.PX + VG.RW / 2, y = VG.Y0 + r * VG.PY + VG.RW / 2, w0 = VG.PX - VG.RW, h0 = VG.PY - VG.RW, s = rnd(c * 37 + r * 11 + 5);
-      if (s < 0.28) out.push([x, y, w0, h0]);
-      else if (s < 0.62) {
-        var sw = Math.round(w0 * (0.38 + rnd(c + r * 3 + 1) * 0.24));
-        out.push([x, y, sw - gap / 2, h0], [x + sw + gap / 2, y, w0 - sw - gap / 2, h0]);
-      } else {
-        var hw = (w0 - gap) / 2, hh = (h0 - gap) / 2;
-        out.push([x, y, hw, hh], [x + hw + gap, y, hw, hh], [x, y + hh + gap, hw, hh], [x + hw + gap, y + hh + gap, hw, hh]);
-      }
+      put.push(best);
+      var n = grp(pg), c = z === 0 ? P.green : z === 1 ? TEAL : '#93A7BA';
+      if (k % 3 === 1) frag(n, best.r, rnd(k) * 6, c);
+      else if (k % 7 === 3) fiber(n, best.r * 1.2, best.r * 0.5, c, 0.8);
+      else circ(n, 0, 0, best.r, z === 0 ? D.sGreen : z === 1 ? D.sTeal : D.sGrey);
+      parts.push({ n: n, x: best.x, y: AX - best.y, at: 0.3 + best.x / 1100 * 1.3 + rnd(k) * 0.3, ph: rnd(k * 11) * 6.28 });
     }
-    return out;
-  })();
-  /* 측정 차량 경로(도로 중심선 위) */
-  var VROUTE = [[110, 864], [110, 480], [410, 480], [410, 352], [560, 352], [560, 96], [1010, 96], [1010, 352], [1160, 352], [1160, 736], [710, 736], [710, 608], [260, 608], [260, 864], [110, 864]];
-  /* 개념상의 고농도 구간 세 곳(HA1–HA3) + 통계적으로 뭉치지 않는 약한 봉우리 하나 */
-  var VHOT = [{ x: 410, y: 420, a: 0.86 }, { x: 790, y: 96, a: 0.86 }, { x: 960, y: 736, a: 0.86 }, { x: 470, y: 608, a: 0.3 }];
-  function vConc(x, y) {
-    var v = 0.16 + 0.06 * Math.sin(x * 0.021 + 1.3) + 0.05 * Math.cos(y * 0.017 + x * 0.004);
-    for (var k = 0; k < VHOT.length; k++) {
-      var dx = x - VHOT[k].x, dy = y - VHOT[k].y;
-      v += VHOT[k].a * Math.exp(-(dx * dx + dy * dy) / 7200);
+    var axL = grp(hud);
+    txt(axL, pick2(X25, 362), pick2(814, 1066), '2.5 ㎛', 40, { anchor: 'middle', w: 700 }); txt(axL, pick2(X10, 741), pick2(814, 1066), '10 ㎛', 40, { anchor: 'middle', w: 700 });
+    txt(axL, pick2(60, 50), pick2(866, 1136), '작은 입자', 34, { fill: P.sub }); txt(axL, pick2(1140, 950), pick2(866, 1136), '큰 입자', 34, { anchor: 'end', fill: P.sub });
+    function mark(x, y, col, s) {
+      var gg = grp(hud), ln = el('path', { stroke: col, 'stroke-width': 3, fill: 'none', opacity: 0.9 }, gg), n = big(gg, x, y - 24, pick2(118, 102), { fill: col, anchor: 'end' }), t = txt(gg, x - 4, y - 24, s, 36, { anchor: 'end', fill: SOFT });
+      return { g: gg, ln: ln, n: n, t: t, x: x, y: y };
     }
-    return v;
-  }
-  function vCol(v) { return v >= 0.6 ? V.hot : v >= 0.36 ? V.lime : V.sky; }
-  var VSAMP = K.samplePoly(VROUTE, 600);
-  var VDOTS = (function () {
-    var s = K.samplePoly(VROUTE, 300), out = [];
-    for (var k = 0; k < s.length - 1; k++) out.push({ x: s[k][0], y: s[k][1], v: vConc(s[k][0], s[k][1]), u: k / (s.length - 1) });
-    return out;
-  })();
-  /* 격자 칸(도로 위에 중심) 집계 */
-  var VCW = 75, VCH = 64;
-  var VCELL = (function () {
-    var map = {}, list = [], k;
-    for (k = 0; k < VDOTS.length; k++) {
-      var d = VDOTS[k], i = Math.floor((d.x - VG.X0 + VCW / 2) / VCW), j = Math.floor((d.y - VG.Y0 + VCH / 2) / VCH), key = i + ':' + j;
-      if (!map[key]) { map[key] = { cx: VG.X0 + i * VCW, cy: VG.Y0 + j * VCH, s: 0, n: 0 }; list.push(map[key]); }
-      map[key].s += d.v; map[key].n++;
-      d.cell = map[key];
-    }
-    var groups = [[], [], []];
-    for (k = 0; k < list.length; k++) {
-      var c = list[k];
-      c.v = c.s / c.n;
-      c.grp = -1;
-      if (c.v >= 0.55) {
-        var best = 0, bd = 1e9;
-        for (var q = 0; q < 3; q++) { var dd = Math.pow(c.cx - VHOT[q].x, 2) + Math.pow(c.cy - VHOT[q].y, 2); if (dd < bd) { bd = dd; best = q; } }
-        c.grp = best; groups[best].push(c);
-      }
-    }
-    var boxes = [];
-    for (k = 0; k < 3; k++) {
-      var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-      for (q = 0; q < groups[k].length; q++) {
-        var g = groups[k][q];
-        x0 = Math.min(x0, g.cx - VCW / 2); x1 = Math.max(x1, g.cx + VCW / 2);
-        y0 = Math.min(y0, g.cy - VCH / 2); y1 = Math.max(y1, g.cy + VCH / 2);
-      }
-      boxes.push({ x0: x0 - 8, y0: y0 - 8, x1: x1 + 8, y1: y1 + 8, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 });
-    }
-    return { list: list, boxes: boxes };
-  })();
-
-  /* 공용 바닥: 도로 + 지붕 */
-  function vBase(L) {
-    var g = el('g', {}, L.mid), c, r, d = '';
-    el('rect', { x: -500, y: -500, width: W + 1000, height: H + 1000, fill: V.road }, g);
-    for (c = 0; c <= 12; c++) d += 'M' + (VG.X0 + c * VG.PX) + ' -400V1400';
-    for (r = 0; r <= 11; r++) d += 'M-400 ' + (VG.Y0 + r * VG.PY) + 'H1700';
-    el('path', { d: d, fill: 'none', stroke: '#1C3753', 'class': w(1), 'stroke-dasharray': '10 14' }, g);
-    for (var k = 0; k < VBLK.length; k++) {
-      var b = VBLK[k];
-      el('rect', { x: f2(b[0]), y: f2(b[1]), width: f2(b[2]), height: f2(b[3]), rx: 3, fill: V.roof, stroke: V.roofL, 'class': w(1) }, g);
-      if (rnd(k * 5 + 2) > 0.7) el('rect', { x: f2(b[0] + b[2] * 0.2), y: f2(b[1] + b[3] * 0.25), width: f2(b[2] * 0.22), height: f2(b[3] * 0.3), fill: '#1B3A58' }, g);
-    }
-    return g;
-  }
-  /* 옅은 연기: 여러 지붕에서 피어올라 바람에 섞인다 */
-  function vSmoke(parent, ctx, n, seed) {
-    var fid = ctx.id('b');
-    var fl = el('filter', { id: fid, x: '-80%', y: '-80%', width: '260%', height: '260%' }, ctx.defs);
-    el('feGaussianBlur', { stdDeviation: 9 }, fl);
-    var g = el('g', { filter: 'url(#' + fid + ')', fill: '#A9BCCF' }, parent), list = [];
-    for (var k = 0; k < n; k++) {
-      var b = VBLK[Math.floor(rnd(seed + k * 7) * VBLK.length)];
-      var sx = 60 + rnd(seed + k * 3) * 1080, sy = 60 + rnd(seed + k * 9) * 780;
-      if (b && b[0] > 0 && b[0] < W && b[1] > 0 && b[1] < H) { sx = b[0] + b[2] / 2; sy = b[1] + b[3] / 2; }
-      for (var q = 0; q < 3; q++) list.push({ n: el('circle', { r: 10 }, g), x: sx, y: sy, ph: q / 3 + rnd(seed + k) * 0.3, sp: 0.16 + rnd(seed + k * 13) * 0.1 });
-    }
-    return function (l, amt) {
-      O(g, amt);
-      if (amt <= 0) return;
-      for (var q = 0; q < list.length; q++) {
-        var p = list[q], a = mod(l * p.sp + p.ph, 1);
-        A(p.n, 'cx', p.x + a * 120); A(p.n, 'cy', p.y - a * 46 + Math.sin(a * 5 + q) * 6);
-        A(p.n, 'r', 10 + a * 46);
-        O(p.n, 0.26 * Math.sin(Math.PI * a));
-      }
-    };
-  }
-  function vDots(parent, r) {
-    var g = el('g', {}, parent), list = [];
-    for (var k = 0; k < VDOTS.length; k++) list.push(el('circle', { cx: f2(VDOTS[k].x), cy: f2(VDOTS[k].y), r: r, fill: vCol(VDOTS[k].v) }, g));
-    return { g: g, list: list };
-  }
-  function scrimTL(ctx, hud, r) {
-    var id = ctx.id('sc'), rg2 = el('radialGradient', { id: id, cx: 0.08, cy: 0.06, r: 0.75 }, ctx.defs);
-    el('stop', { offset: 0, 'stop-color': '#0B1A2B', 'stop-opacity': 0.92 }, rg2);
-    el('stop', { offset: 0.6, 'stop-color': '#0B1A2B', 'stop-opacity': 0.7 }, rg2);
-    el('stop', { offset: 1, 'stop-color': '#0B1A2B', 'stop-opacity': 0 }, rg2);
-    return el('rect', { x: 0, y: 0, width: r[0], height: r[1], fill: 'url(#' + id + ')' }, hud);
-  }
-
-  /* 1. 시설이 밀집한 산업단지 */
-  function vcPark(L, hud, ctx) {
-    vBase(L);
-    var smoke = vSmoke(L.front, ctx, 18, 3);
-    var sid = ctx.id('s'), lg = el('linearGradient', { id: sid, x1: 0, y1: 0, x2: 0, y2: 1 }, ctx.defs);
-    el('stop', { offset: 0, 'stop-color': '#0B1A2B', 'stop-opacity': 0 }, lg);
-    el('stop', { offset: 0.5, 'stop-color': '#0B1A2B', 'stop-opacity': 0.84 }, lg);
-    el('stop', { offset: 1, 'stop-color': '#0B1A2B', 'stop-opacity': 0.96 }, lg);
-    var scrim = el('rect', { x: 0, y: 470, width: W, height: 430, fill: 'url(#' + sid + ')' }, hud);
-    var num = BigNum(ctx, hud, 52, 752, 200, { fill: V.lime });
-    var lab = el('g', {}, hud);
-    txt(lab, 62, 856, '중소 제조시설 (약)', 46, { w: 700 });
-    var area = el('g', {}, hud);
-    el('rect', { x: 846, y: 784, width: 300, height: 86, rx: 43, fill: 'rgba(8,21,34,.86)', stroke: V.sky, 'stroke-width': 2 }, area);
-    txt(area, 996, 844, '15.4 km²', 48, { anchor: 'middle', disp: true, fill: V.sky, w: 600 });
-    return function (l) {
-      smoke(l, 0.4 + 0.6 * seg(l, 0, 1.2));
-      O(scrim, eo(seg(l, 0.6, 1.2)));
-      num.set(seg(l, 1.0, 1.5), comma(Math.round(9000 * eo(seg(l, 1.1, 2.5)) / 100) * 100));
-      fade(lab, l, 1.6, 2.1, 14);
-      fade(area, l, 2.6, 3.1, -12);
-    };
-  }
-
-  /* 2. 차량 이동 측정 */
-  function vcDrive(L, hud, ctx) {
-    vBase(L);
-    var smoke = vSmoke(L.front, ctx, 18, 3);
-    var dd = '';
-    for (var k = 0; k < VROUTE.length; k++) dd += (k ? 'L' : 'M') + VROUTE[k][0] + ' ' + VROUTE[k][1];
-    el('path', { d: dd, fill: 'none', stroke: V.lime, opacity: 0.16, 'class': w(2), 'stroke-linejoin': 'round' }, L.mid);
-    var trail = el('path', { d: dd, fill: 'none', stroke: V.lime, opacity: 0.5, 'class': w(3), 'stroke-linejoin': 'round', pathLength: 1, 'stroke-dasharray': '1 1', 'stroke-dashoffset': 1 }, L.mid);
-    var dots = vDots(L.mid, 5.5);
-    /* 측정 차량(위에서 본 모습) */
-    var car = el('g', {}, L.mid);
-    var ring = el('circle', { r: 20, fill: 'none', stroke: V.lime, 'class': w(2) }, car);
-    var body = el('g', {}, car);
-    el('rect', { x: -24, y: -13, width: 48, height: 26, rx: 7, fill: '#E6F2D4', stroke: '#0B1A2B', 'class': w(2) }, body);
-    el('rect', { x: 6, y: -10, width: 13, height: 20, rx: 3, fill: '#2B4866' }, body);
-    el('rect', { x: -16, y: -6, width: 16, height: 12, rx: 2, fill: V.lime }, body);
-    el('circle', { cx: -8, cy: 0, r: 3, fill: '#0B1A2B' }, body);
-
-    var scr0 = scrimTL(ctx, hud, [700, 420]);
-    var num = BigNum(ctx, hud, 52, 190, 160, { fill: V.lime });
-    var sub = el('g', {}, hud);
-    txt(sub, 62, 284, '4초 간격', 42, { w: 700, fill: P.ink });
-    /* 계기판: 스펙트럼 봉우리 */
-    var pan = el('g', {}, hud);
-    el('rect', { x: 330, y: 764, width: 360, height: 120, rx: 18, fill: 'rgba(8,21,34,.9)', stroke: '#2B4866', 'stroke-width': 2 }, pan);
-    txt(pan, 352, 806, 'SIFT-MS', 34, { disp: true, fill: P.mute, w: 600 });
-    var bars = [], NB = 22, pk = [0.18, 0.41, 0.63, 0.86];
-    for (k = 0; k < NB; k++) {
-      var base = 0.12;
-      for (var q = 0; q < pk.length; q++) base += Math.exp(-Math.pow((k / (NB - 1) - pk[q]) / 0.05, 2)) * (0.55 + 0.35 * rnd(q + 3));
-      bars.push({ n: el('rect', { x: 352 + k * 14.6, width: 9, rx: 2, fill: V.lime }, pan), b: Math.min(base, 1), ph: rnd(k * 7) * 6.28 });
-    }
-    return function (l) {
-      var q2, p = eio(seg(l, 0.5, 4.8));
-      smoke(l, 0.6 - 0.35 * seg(l, 0, 3));
-      A(trail, 'stroke-dashoffset', f2(1 - p));
-      for (q2 = 0; q2 < dots.list.length; q2++) {
-        var dt = VDOTS[q2], on = dt.u <= p;
-        O(dots.list[q2], on ? 0.95 : 0);
-        if (on) A(dots.list[q2], 'r', 5.5 + 4 * clamp(1 - (p - dt.u) * 30, 0, 1));
-      }
-      var cp = K.polyAt(VSAMP, p);
-      T(car, 'translate(' + f2(cp[0]) + ',' + f2(cp[1]) + ')');
-      T(body, 'rotate(' + f2(cp[2] * 180 / Math.PI) + ')');
-      O(car, seg(l, 0.1, 0.5));
-      var a = mod(l * 1.25, 1);
-      A(ring, 'r', 18 + 30 * a); O(ring, (1 - a) * 0.8 * (p < 1 ? 1 : 0));
-      var vNow = vConc(cp[0], cp[1]);
-      O(scr0, eo(seg(l, 0.3, 0.8)));
-      num.set(seg(l, 0.4, 0.9), Math.round(80 * p) + ' km');
-      fade(sub, l, 1.0, 1.5, 12);
-      O(pan, eo(seg(l, 0.6, 1.1)));
-      for (q2 = 0; q2 < bars.length; q2++) {
-        var bb = bars[q2], hgt = 4 + 54 * bb.b * (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(l * 7 + bb.ph))) * (0.7 + 0.5 * clamp(vNow, 0, 1));
-        A(bb.n, 'y', 870 - hgt); A(bb.n, 'height', hgt);
-        A(bb.n, 'fill', bb.b > 0.6 && vNow >= 0.6 ? V.hot : V.lime);
-      }
-    };
-  }
-
-  /* 3. 공간 통계로 고농도 지역 선별 */
-  function vcHot(L, hud, ctx) {
-    vBase(L);
-    var k, q;
-    var dd = '';
-    for (k = 0; k < VROUTE.length; k++) dd += (k ? 'L' : 'M') + VROUTE[k][0] + ' ' + VROUTE[k][1];
-    var line = el('path', { d: dd, fill: 'none', stroke: V.lime, opacity: 0.5, 'class': w(3), 'stroke-linejoin': 'round' }, L.mid);
-    var cg = el('g', {}, L.mid), cells = [];
-    for (k = 0; k < VCELL.list.length; k++) {
-      var c = VCELL.list[k];
-      cells.push({ c: c, n: el('rect', { x: f2(c.cx - VCW / 2 + 3), y: f2(c.cy - VCH / 2 + 3), width: VCW - 6, height: VCH - 6, rx: 5, fill: c.v >= 0.36 ? 'rgba(168,214,92,.3)' : 'rgba(125,184,240,.18)', stroke: c.v >= 0.36 ? V.lime : V.sky, 'class': w(1) }, cg), at: 1.1 + rnd(k * 3) * 0.5 });
-    }
-    var dots = vDots(L.mid, 5.5);
-    var outs = [];
-    for (k = 0; k < 3; k++) {
-      var b = VCELL.boxes[k];
-      outs.push(el('rect', { x: f2(b.x0), y: f2(b.y0), width: f2(b.x1 - b.x0), height: f2(b.y1 - b.y0), rx: 10, fill: 'none', stroke: '#FFFFFF', 'class': w(3), pathLength: 1, 'stroke-dasharray': '1 1', 'stroke-dashoffset': 1 }, L.mid));
-    }
-    var scr0 = scrimTL(ctx, hud, [640, 320]);
-    var tag = el('g', {}, hud);
-    txt(tag, 62, 108, 'Getis-Ord Gi*', 44, { disp: true, fill: P.ink, w: 600 });
-    /* 표지 자리: [정렬, x 보정, y 보정, 기준(가운데 아래 b / 가운데 위 t / 왼쪽 l)] */
-    var labs = [], LP = [['end', -18, 18, 'l'], ['middle', 0, 66, 'b'], ['middle', 0, -22, 't']];
-    for (k = 0; k < 3; k++) {
-      var lg2 = el('g', {}, hud);
-      var t2 = txt(lg2, 0, 0, 'HA' + (k + 1), 56, { disp: true, anchor: LP[k][0], fill: '#FFFFFF', w: 700 });
-      t2.setAttribute('stroke', '#0B1A2B'); t2.setAttribute('stroke-width', 12); t2.setAttribute('paint-order', 'stroke'); t2.setAttribute('stroke-linejoin', 'round');
-      labs.push({ g: lg2, t: t2 });
-    }
-    var conf = el('g', {}, hud);
-    el('rect', { x: 352, y: 786, width: 316, height: 80, rx: 40, fill: 'rgba(8,21,34,.9)', stroke: V.lime, 'stroke-width': 2 }, conf);
-    txt(conf, 510, 840, '95% 신뢰수준', 40, { anchor: 'middle', w: 700 });
-
-    return function (l, cam, d) {
-      var gather = eio(seg(l, 0.7, 1.6));
-      for (q = 0; q < dots.list.length; q++) {
-        var dt = VDOTS[q];
-        A(dots.list[q], 'cx', f2(lerp(dt.x, dt.cell.cx, gather)));
-        A(dots.list[q], 'cy', f2(lerp(dt.y, dt.cell.cy, gather)));
-        A(dots.list[q], 'r', lerp(5.5, 2.5, gather));
-        O(dots.list[q], 0.95 - 0.8 * seg(l, 1.3, 1.9));
-      }
-      O(line, 0.5 * (1 - seg(l, 0.6, 1.4)));
-      for (q = 0; q < cells.length; q++) {
-        var ce = cells[q], g2 = ce.c.grp, lit = g2 >= 0 ? eo(seg(l, 2.1 + g2 * 0.35, 2.4 + g2 * 0.35)) : 0;
-        O(ce.n, seg(l, ce.at, ce.at + 0.4) * (g2 >= 0 ? 1 : 1 - 0.45 * seg(l, 2.0, 2.6)));
-        if (g2 >= 0) {
-          A(ce.n, 'fill', lit > 0 ? 'rgba(242,163,58,' + f2(0.25 + 0.45 * lit) + ')' : 'rgba(168,214,92,.3)');
-          A(ce.n, 'stroke', lit > 0.4 ? V.hot : V.lime);
-        }
-      }
-      var hideE = 1 - seg(l, d - 0.9, d - 0.6);
-      for (q = 0; q < 3; q++) {
-        var st = 2.1 + q * 0.35;
-        A(outs[q], 'stroke-dashoffset', f2(1 - eo(seg(l, st, st + 0.45))));
-        O(outs[q], seg(l, st, st + 0.1));
-        var b2 = VCELL.boxes[q], md = LP[q][3], ax = md === 'l' ? b2.x0 : b2.cx, ay = md === 'b' ? b2.y1 : md === 't' ? b2.y0 : b2.cy;
-        var sp = scr(cam, ax, ay);
-        A(labs[q].t, 'x', f2(sp[0] + LP[q][1])); A(labs[q].t, 'y', f2(sp[1] + LP[q][2]));
-        var e = eo(seg(l, st + 0.15, st + 0.5));
-        O(labs[q].g, e * hideE);
-      }
-      O(scr0, eo(seg(l, 0.2, 0.7)) * hideE);
-      fade(tag, l, 0.3, 0.8, 12); O(tag, eo(seg(l, 0.3, 0.8)) * hideE);
-      fade(conf, l, 3.3, 3.8, 14); O(conf, eo(seg(l, 3.3, 3.8)) * hideE);
-    };
-  }
-
-  /* 4. 드론으로 상공에서 확인 (옆에서 본 모습) */
-  var VD = { gy: 740, px: 20, tx: 650, ty: 250, roofY: 520 };
-  function vcDrone(L, hud, ctx) {
-    var k, GY = VD.gy;
-    /* 먼 공장 실루엣 */
-    for (k = 0; k < 9; k++) {
-      var fg = K.factory(L.back, '#10253B', '#1A3550', 2);
-      T(fg, 'translate(' + (-60 + k * 160 + rnd(k) * 40) + ',' + (GY - 30) + ') scale(' + f2(1.3 + rnd(k * 3) * 0.5) + ')');
-    }
-    el('rect', { x: -400, y: GY, width: W + 800, height: 500, fill: '#0A1726' }, L.mid);
-    el('line', { x1: -400, y1: GY, x2: W + 400, y2: GY, stroke: '#2B4866', 'class': w(2) }, L.mid);
-    /* 고도 눈금 */
-    var rul = el('g', {}, L.mid);
-    el('line', { x1: 70, y1: GY, x2: 70, y2: GY - 32 * VD.px, stroke: P.dim, 'class': w(2) }, rul);
-    for (k = 0; k <= 30; k += 5) el('line', { x1: 70, y1: GY - k * VD.px, x2: k % 10 ? 82 : 90, y2: GY - k * VD.px, stroke: P.dim, 'class': w(2) }, rul);
-    var band = el('rect', { x: 58, y: GY - 30 * VD.px, width: 44, height: 10 * VD.px, rx: 6, fill: 'rgba(168,214,92,.22)', stroke: V.lime, 'class': w(2) }, L.mid);
-    /* 건물 */
-    var bl = [[-140, 180, 150], [210, 480, 185], [530, 780, 220], [820, 950, 120]];
-    for (k = 0; k < bl.length; k++) {
-      var bx = bl[k];
-      el('rect', { x: bx[0], y: GY - bx[2], width: bx[1] - bx[0], height: bx[2], fill: '#132B43', stroke: '#2B4866', 'class': w(2) }, L.mid);
-      for (var q = 0; q < 3; q++) el('rect', { x: f2(bx[0] + 30 + q * (bx[1] - bx[0] - 70) / 2), y: GY - bx[2] - 14, width: 22, height: 14, fill: '#1B3A58', stroke: '#2B4866', 'class': w(1) }, L.mid);
-    }
-    /* 고농도 지점에서 오르는 옅은 기체(주황), 다른 지붕은 회색 */
-    var puffs = [], pg = el('g', {}, L.mid);
-    for (k = 0; k < 14; k++) {
-      var hotP = k < 8;
-      puffs.push({ n: el('circle', { r: 8, fill: hotP ? V.hot : '#8EA2B7' }, pg), x: hotP ? 700 : [300, 120, 880][k % 3], y: hotP ? GY - 234 : [GY - 199, GY - 164, GY - 134][k % 3], ph: rnd(k * 5) , hot: hotP });
-    }
-    /* 지상 측정 차량(정차) */
-    var van = el('g', {}, L.mid);
-    el('rect', { x: 1010, y: GY - 64, width: 150, height: 46, rx: 9, fill: '#183650', stroke: V.lime, 'class': w(2) }, van);
-    el('rect', { x: 1124, y: GY - 58, width: 28, height: 20, rx: 4, fill: '#2B4866' }, van);
-    el('circle', { cx: 1042, cy: GY - 14, r: 13, fill: '#0B1A2B', stroke: '#56718D', 'class': w(2) }, van);
-    el('circle', { cx: 1130, cy: GY - 14, r: 13, fill: '#0B1A2B', stroke: '#56718D', 'class': w(2) }, van);
-    el('line', { x1: 1048, y1: GY - 64, x2: 1048, y2: GY - 122, stroke: P.line, 'class': w(2) }, van);
-    el('circle', { cx: 1048, cy: GY - 126, r: 6, fill: V.lime }, van);
-    var vring = el('circle', { cx: 1048, cy: GY - 126, r: 10, fill: 'none', stroke: V.lime, 'class': w(2) }, van);
-    /* 훑어보는 빛 */
-    var cone = el('path', { fill: V.lime, opacity: 0 }, L.mid);
-    /* 드론 */
-    var dr = el('g', {}, L.mid), drIn = el('g', {}, dr);
-    var rod = el('line', { x1: 0, y1: 14, x2: 0, y2: 14, stroke: P.line, 'class': w(3), 'stroke-linecap': 'round' }, drIn);
-    var bag = el('ellipse', { cx: 0, cy: 0, rx: 0, ry: 0, fill: 'rgba(168,214,92,.3)', stroke: V.lime, 'class': w(2) }, drIn);
-    el('line', { x1: -44, y1: -8, x2: 44, y2: -8, stroke: P.line, 'class': w(3), 'stroke-linecap': 'round' }, drIn);
-    el('line', { x1: -40, y1: -8, x2: -40, y2: -16, stroke: P.line, 'class': w(3) }, drIn);
-    el('line', { x1: 40, y1: -8, x2: 40, y2: -16, stroke: P.line, 'class': w(3) }, drIn);
-    el('rect', { x: -30, y: -10, width: 60, height: 22, rx: 8, fill: '#DCE7F2' }, drIn);
-    el('rect', { x: -9, y: 8, width: 18, height: 9, rx: 3, fill: V.lime }, drIn);
-    var rot = [el('ellipse', { cx: -40, cy: -18, rx: 26, ry: 3.2, fill: 'rgba(220,231,242,.75)' }, drIn), el('ellipse', { cx: 40, cy: -18, rx: 26, ry: 3.2, fill: 'rgba(220,231,242,.75)' }, drIn)];
-
-    var alt = el('g', {}, hud);
-    var altT = txt(alt, 0, 0, '20–30 m', 48, { disp: true, fill: V.lime, w: 700 });
-    var bagL = el('g', {}, hud);
-    var lead = el('polyline', { fill: 'none', stroke: V.lime, 'stroke-width': 2 }, bagL);
-    var bagT = txt(bagL, 0, 0, '시료 채취 백', 40, { w: 700 });
-
-    function dpos(l) {
-      var e1 = eio(seg(l, 0.6, 1.7)), e2 = eio(seg(l, 1.8, 3.0));
-      var x = lerp(1100, VD.tx, e2), y = lerp(GY - 80, VD.ty, e1);
-      return [x, y, e2 > 0 && e2 < 1 ? (seg(l, 1.8, 2.4) - seg(l, 2.4, 3.0)) : 0];
+    var m95 = mark(pick2(X10, 741), pick2(196, 268), '#8BE0F0', '10 ㎛ 미만'), m40 = mark(pick2(X25, 362), pick2(402, 560), P.green, '2.5 ㎛ 미만');
+    A(m95.t, 'x', m95.x - pick2(262, 232)); A(m40.t, 'y', m40.y - pick2(134, 120));
+    function upd(m, l, t, val, pre, cam) {
+      var e = eio(seg(l, t, t + 0.9)), b = scr(cam, m.x, AX);
+      A(m.ln, 'd', 'M' + f2(lerp(m.x, 40, e)) + ' ' + m.y + 'H' + m.x + 'V' + f2(lerp(m.y, b[1], e)));
+      O(m.g, seg(l, t, t + 0.3));
+      m.n.set(seg(l, t + 0.1, t + 0.7), pre + Math.round(val * eo(seg(l, t + 0.2, t + 1.3))) + '%');
     }
     return function (l, cam) {
-      var q2, a;
-      var p = dpos(l), bob = Math.sin(l * 2.3) * 3 * seg(l, 0.6, 1.0);
-      var dx = p[0], dy = p[1] + bob;
-      T(dr, 'translate(' + f2(dx) + ',' + f2(dy) + ')');
-      T(drIn, 'rotate(' + f2(-7 * p[2] + Math.sin(l * 1.7) * 1.2) + ')');
-      for (q2 = 0; q2 < 2; q2++) A(rot[q2], 'rx', f2(4 + 24 * Math.abs(Math.cos(l * 38 + q2 * 1.3))));
-      var rl = 78 * eo(seg(l, 3.0, 3.4));
-      A(rod, 'y2', f2(14 + rl));
-      var bi = eo(seg(l, 3.4, 4.6)), bry = lerp(6, 30, bi);
-      A(bag, 'cy', f2(14 + rl + bry)); A(bag, 'rx', f2(lerp(4, 22, bi) * (1 + 0.03 * Math.sin(l * 4)))); A(bag, 'ry', f2(bry));
-      O(bag, seg(l, 3.35, 3.5));
-      /* 훑는 빛: 건물 지붕까지 */
-      var over = dx > 560 && dx < 760, sc = seg(l, 1.7, 1.9) * (1 - seg(l, 3.0, 3.3));
-      A(cone, 'd', 'M' + f2(dx - 8) + ' ' + f2(dy + 16) + 'L' + f2(dx - 64) + ' ' + VD.roofY + 'L' + f2(dx + 64) + ' ' + VD.roofY + 'L' + f2(dx + 8) + ' ' + f2(dy + 16) + 'Z');
-      A(cone, 'fill', over ? V.hot : V.lime);
-      O(cone, sc * (over ? 0.2 : 0.12));
-      for (q2 = 0; q2 < puffs.length; q2++) {
-        var pf = puffs[q2]; a = mod(l * (pf.hot ? 0.32 : 0.22) + pf.ph, 1);
-        A(pf.n, 'cx', f2(pf.x + a * 70 + Math.sin(a * 6 + q2) * 6)); A(pf.n, 'cy', f2(pf.y - a * 150));
-        A(pf.n, 'r', f2(7 + a * 26)); O(pf.n, (pf.hot ? 0.3 : 0.14) * Math.sin(Math.PI * a));
+      mv(l);
+      A(cr, 'width', 1400 * smooth(seg(l, 0.1, 1.9)));
+      for (var q = 0; q < parts.length; q++) {
+        var p = parts[q], e = eo(seg(l, p.at, p.at + 0.9));
+        T(p.n, 'translate(' + f2(p.x + Math.sin(l * 0.9 + p.ph) * 2) + ',' + f2(p.y - 90 * (1 - e) + Math.cos(l * 1.1 + p.ph) * 2) + ')'); O(p.n, e);
       }
-      a = mod(l * 0.9, 1);
-      A(vring, 'r', 8 + 22 * a); O(vring, 1 - a);
-      O(band, eo(seg(l, 0.9, 1.4)));
-      var sp = scr(cam, 112, VD.gy - 25 * VD.px);
-      A(altT, 'x', f2(sp[0])); A(altT, 'y', f2(sp[1] + 17));
-      O(alt, eo(seg(l, 1.0, 1.5)));
-      var bp = scr(cam, dx + 24, dy + 14 + rl + bry);
-      A(bagT, 'x', 852); A(bagT, 'y', 470);
-      A(lead, 'points', f2(bp[0]) + ',' + f2(bp[1]) + ' ' + f2(lerp(bp[0], 838, eo(seg(l, 3.9, 4.3)))) + ',' + f2(lerp(bp[1], 456, eo(seg(l, 3.9, 4.3)))));
-      O(bagL, eo(seg(l, 3.9, 4.3)));
-    };
-  }
-
-  /* 5. 서로 다른 화학 조성 — 개념도: 수치·축 눈금 없음 */
-  var VPROF = [
-    { t: 'HA1', dom: ['톨루엔 · ', '자일렌+에틸벤젠'], near: '화학제품 제조시설 인근', h: [1.0, 0.78, 0.2, 0.14, 0.22, 0.16], hi: [0, 1] },
-    { t: 'HA2', dom: ['메틸에틸케톤(MEK) · ', '톨루엔'], near: '페인트 제조시설 인근', h: [0.74, 0.18, 1.0, 0.16, 0.2, 0.24], hi: [2, 0] },
-    { t: 'HA3', dom: ['톨루엔 · 아크롤레인'], near: '도장시설 인근', h: [1.0, 0.2, 0.16, 0.7, 0.22, 0.18], hi: [0, 3] }
-  ];
-  function vcProfile(L, hud, ctx) {
-    var k, q, base = 640, MAXH = 262, BW = 34, GAP = 16;
-    var dB = dust(L.back, 30, 511, { a: 0.3 });
-    var cols = [];
-    for (k = 0; k < 3; k++) {
-      var pr = VPROF[k], cx = 200 + k * 400, x0 = cx - (6 * BW + 5 * GAP) / 2;
-      if (k) el('line', { x1: cx - 200, y1: 120, x2: cx - 200, y2: 740, stroke: '#1E3A57', 'class': w(2) }, L.mid);
-      el('line', { x1: x0 - 14, y1: base, x2: x0 + 6 * BW + 5 * GAP + 14, y2: base, stroke: P.dim, 'class': w(2) }, L.mid);
-      var gb = [], db = [];
-      for (q = 0; q < 6; q++) {
-        var isHi = pr.hi.indexOf(q) >= 0, bx = x0 + q * (BW + GAP);
-        gb.push(el('rect', { x: bx, width: BW, y: base, height: 0, rx: 3, fill: isHi ? V.lime : '#4A6582' }, L.mid));
-        db.push(el('rect', { x: bx + 8, width: BW, y: base, height: 0, rx: 3, fill: 'none', stroke: V.sky, 'class': w(3), 'stroke-dasharray': '7 5' }, L.mid));
-      }
-      var glow = el('rect', { x: x0 - 18, y: base - MAXH - 24, width: 6 * BW + 5 * GAP + 44, height: MAXH + 40, rx: 14, fill: 'none', stroke: V.lime, 'class': w(2) }, L.mid);
-      var head = el('g', {}, hud);
-      txt(head, cx, 172, pr.t, 60, { disp: true, anchor: 'middle', fill: '#FFFFFF', w: 700 });
-      var dom = el('g', {}, hud);
-      var dt = txt(dom, cx, 234, '', 36, { anchor: 'middle', fill: V.lime, w: 700 });
-      for (q = 0; q < pr.dom.length; q++) {
-        var ts = el('tspan', { x: cx, dy: q ? 44 : 0 }, dt);
-        ts.textContent = pr.dom[q];
-      }
-      var near = el('g', {}, hud);
-      txt(near, cx, 704, pr.near, 36, { anchor: 'middle', fill: P.mute, w: 600 });
-      cols.push({ gb: gb, db: db, h: pr.h, glow: glow, head: head, dom: dom, near: near, d: k * 0.3 });
-    }
-    var leg = el('g', {}, hud);
-    el('rect', { x: 392, y: 806, width: 34, height: 34, rx: 4, fill: V.lime }, leg);
-    txt(leg, 440, 836, '지상', 38, { w: 700 });
-    el('rect', { x: 620, y: 806, width: 34, height: 34, rx: 4, fill: 'none', stroke: V.sky, 'stroke-width': 3, 'stroke-dasharray': '7 5' }, leg);
-    txt(leg, 668, 836, '드론', 38, { w: 700 });
-
-    return function (l) {
-      dB(l);
-      for (k = 0; k < cols.length; k++) {
-        var c = cols[k], d = c.d;
-        fade(c.head, l, 0.3 + d, 0.8 + d, 12);
-        for (q = 0; q < 6; q++) {
-          var hg = MAXH * c.h[q] * eo(seg(l, 0.6 + d + q * 0.05, 1.4 + d + q * 0.05));
-          A(c.gb[q], 'y', base - hg); A(c.gb[q], 'height', hg);
-          var hd = MAXH * c.h[q] * eo(seg(l, 1.6 + d + q * 0.05, 2.3 + d + q * 0.05));
-          A(c.db[q], 'y', base - hd); A(c.db[q], 'height', hd);
-          O(c.db[q], seg(l, 1.6 + d, 1.8 + d));
-        }
-        fade(c.dom, l, 1.3 + d, 1.8 + d, 10);
-        var m = seg(l, 2.3 + d, 2.9 + d);
-        O(c.glow, m > 0 ? 0.15 + 0.6 * Math.sin(Math.PI * Math.min(m * 1.4, 1)) * (m < 1 ? 1 : 0) + (m >= 1 ? 0.15 : 0) : 0);
-        fade(c.near, l, 2.7 + d, 3.2 + d, 10);
-      }
-      fade(leg, l, 1.5, 2.0, 10);
+      O(axL, eo(seg(l, 0.2, 0.8)));
+      var a = eio(seg(l, 1.7, 2.5)), b = eio(seg(l, 2.5, 3.3));
+      O(full, 1); O(aT, a); O(aG, b);
+      upd(m95, l, 1.6, 95, '', cam); upd(m40, l, 2.4, 40, '약 ', cam);
     };
   }
 
   /* ---------- 카메라 ---------- */
   /* 기본: 한 점을 두고 천천히 밀어 들어간다 */
   function push(fx, fy, s0, s1) {
-    return function (l, d) {
-      var p = eio(seg(l, 0, d));
-      return { fx: fx, fy: fy, sx: fx, sy: fy, s: lerp(s0, s1, p) };
-    };
+    return function (l, d) { return { fx: fx, fy: fy, sx: fx, sy: fy, s: lerp(s0, s1, smooth(seg(l, -0.6, d + 0.6))) }; };
   }
-  /* 끝에서 한 점으로 확대해 들어감 (다음 장면과 매치컷) */
+  /* 가까이에서 시작해 천천히 물러난다 */
+  function pull(fx, fy, s0, dur) {
+    return function (l) { var e = 1 - Math.pow(1 - seg(l, -0.6, dur), 3); return { fx: fx, fy: fy, sx: lerp(CX, fx, e), sy: lerp(CY, fy, e), s: s0 * Math.pow(1 / s0, e) + 0.012 * seg(l, 0, 6) }; };
+  }
+  /* 끝에서 한 점으로 확대해 들어감 (다음 장면과 이어짐) */
   function zoomOut(base, px, py, sEnd) {
     return function (l, d) {
-      var c = base(l, d), e = eio(seg(l, d - 0.85, d - 0.1));
+      var c = base(l, d), e = eio(seg(l, d - ZOUT, d));
       if (e <= 0) return c;
-      return { fx: lerp(c.fx, px, e), fy: lerp(c.fy, py, e), sx: lerp(c.sx, CX, e), sy: lerp(c.sy, CY, e), s: c.s * Math.pow(sEnd / c.s, e) };
+      return { fx: lerp(c.fx, px, e), fy: lerp(c.fy, py, e), sx: lerp(c.sx, CX, e), sy: lerp(c.sy, CY, e), s: c.s * Math.pow(sEnd / c.s, e), z: e };
     };
   }
   /* 시작에서 한 점 확대 상태로부터 빠져나옴 */
   function zoomIn(base, px, py, sStart, dur) {
     return function (l, d) {
-      var c = base(l, d), e = eio(seg(l, 0.12, dur || 1.4));
+      var c = base(l, d), e = eio(seg(l, 0, dur));
       if (e >= 1) return c;
-      return { fx: lerp(px, c.fx, e), fy: lerp(py, c.fy, e), sx: lerp(CX, c.sx, e), sy: lerp(CY, c.sy, e), s: sStart * Math.pow(c.s / sStart, e) };
+      return { fx: lerp(px, c.fx, e), fy: lerp(py, c.fy, e), sx: lerp(CX, c.sx, e), sy: lerp(CY, c.sy, e), s: sStart * Math.pow(c.s / sStart, e), z: 1 - e };
     };
   }
-
   var bcFocus = { x: BC2.x0 + BC2.fc * BC2.p, y: BC2.y0 + BC2.fr * BC2.p };
-  var vHA2 = VCELL.boxes[1];
-  /* sfx: [장면 안 시각(초), 효과음, 인자] — 장면 시작 전(음수)은 전환 소리 */
+  var vFocus = VV.p(VHOT[1][0], VHOT[1][1], 1);
+
+  /* ko = 한국어 요약 제목, title = 논문 원제. sfx: [장면 안 시각(초), 효과음, 인자] — 음수는 전환 소리 */
   var PAPERS = [
     {
-      key: 'voc', name: 'VOC 추적', accent: V.lime, oa: false,
+      key: 'voc', name: '휘발성유기화합물', accent: P.green, oa: false,
       journal: 'Atmospheric Environment', year: '2026', cite: 'Atmospheric Environment 369, 121807 (2026)',
+      ko: '측정 차량과 드론을 결합해 산업단지의 VOC 배출원을 구분한 연구',
       title: 'Advancing VOC management: A mobile and drone-based approach for industrial emission monitoring',
-      sum: '측정 차량과 드론을 단계적으로 결합해 산업단지의 VOC 배출원을 구분한 연구',
       authors: '<em>Cheonwoong Kang</em>, Hyunjun Shin, Hyunjeong Seo, <em>Hanjin Yoo</em>, <em>Ki-Joon Jeon</em>',
-      auNote: 'Kang, Shin 공동 제1저자 · Jeon 교신저자',
+      auNote: '공동 제1저자 Kang, Shin · 교신저자 Jeon',
       note: '화면의 지도·막대는 이해를 돕기 위한 개념도이며, 실제 측정값은 논문 원문에 있습니다.',
       doi: 'https://doi.org/10.1016/j.atmosenv.2026.121807',
       scenes: [
-        { title: '시설이 밀집한 산업단지', cap: '안산의 B 국가산업단지. 15.4 km²에 중소 제조시설 약 9,000곳이 모여 있어,\n휘발성유기화합물(VOC)의 배출원을 특정하기 어렵습니다.', dur: 5.0, inT: 'fade', build: vcPark,
-          cam: push(600, 450, 2.3, 1.0), sfx: [[-0.35, 'whoosh'], [1.1, 'count', 1.4], [2.65, 'ping', 5]] },
-        { title: '차량 이동 측정', cap: '선택이온유동관 질량분석기(SIFT-MS)를 실은 측정 차량이\n약 80 km 경로를 달리며 4초마다 공기를 분석했습니다.', dur: 5.6, inT: 'fade', build: vcDrive,
-          cam: push(600, 450, 1.0, 1.03), sfx: [[-0.35, 'whoosh'], [0.55, 'count', 4.25], [1.05, 'ping', 0]] },
-        { title: '공간 통계로 고농도 지역 선별', cap: '공간 통계(Getis-Ord Gi*)로 고농도 구간이 밀집한 곳을 찾아,\n우선 조사 지역 세 곳을 정했습니다.', dur: 5.4, inT: 'fade', build: vcHot,
-          cam: zoomOut(push(600, 450, 1.0, 1.03), vHA2.cx, vHA2.cy, 2.4), sfx: [[-0.35, 'whoosh'], [2.15, 'ping', 0], [2.5, 'ping', 3], [2.85, 'ping', 7], [3.35, 'ping', 12]] },
-        { title: '드론으로 상공에서 확인', cap: '드론이 세 지역 상공 20~30 m에서 총휘발성유기화합물(TVOC)이 높은 지점을 찾아\n공기 시료를 채취하고, 같은 SIFT‑MS로 분석했습니다.', dur: 5.6, inT: 'match', build: vcDrone,
-          cam: zoomIn(push(620, 450, 1.0, 1.04), 655, VD.roofY, 2.2, 1.5), sfx: [[0, 'boom'], [1.05, 'ping', 0], [3.0, 'ping', 5], [3.95, 'ping', 7]] },
-        { title: '서로 다른 화학 조성', cap: '지상과 상공에서 같은 화학 조성이 확인됐고,\n인접한 세 지점은 서로 다른 조성으로 구분됐습니다.', dur: 5.2, inT: 'wipe', build: vcProfile,
-          cam: push(600, 450, 1.0, 1.03), sfx: [[-0.5, 'whoosh'], [2.35, 'ping', 0], [2.65, 'ping', 3], [2.95, 'ping', 7]] }
+        { title: '시설이 밀집한 산업단지', cap: '안산의 B 국가산업단지입니다. 15.4 km²에 중소 제조시설 약 9,000곳이 모여 있어\n휘발성유기화합물(VOC)의 배출원을 특정하기 어렵습니다.', dur: 5.2, inT: 'fade', build: vcPark, m: [0.95, -70, 232],
+          cam: pull(600, 500, 1.7, 3.6), sfx: [[-0.35, 'whoosh'], [1.0, 'count', 1.5], [2.45, 'ping', 5]] },
+        { title: '차량 이동 측정', cap: '선택이온유동관 질량분석기(SIFT-MS)를 실은 측정 차량이\n약 80 km를 주행하며 4초마다 공기를 분석했습니다.', dur: 5.8, inT: 'fade', build: vcDrive, m: [0.9, -40, 262],
+          cam: function (l) {
+            var a = K.polyAt(VSAMP, vDrive(l)), p = VV.p(a[0], a[1], 0), e = eio(seg(l, 0, 1.2)) * (1 - eio(seg(l, 3.9, 5.6)));
+            return { fx: lerp(600, p[0], 0.16 * e), fy: lerp(500, p[1], 0.16 * e), sx: 600, sy: 500, s: 1.012 + 0.1 * e };
+          }, sfx: [[-0.35, 'whoosh'], [0.4, 'count', 4.2], [0.8, 'ping', 0]] },
+        { title: '우선 조사 지역 선정', cap: '공간 통계 분석으로 고농도 구간이 밀집한 곳을 찾아\n우선 조사 지역 세 곳을 정했습니다.', dur: 5.6, inT: 'fade', build: vcHot, m: [0.9, -40, 262],
+          cam: zoomOut(push(600, 500, 1.012, 1.03), vFocus[0], vFocus[1], 2.3), sfx: [[-0.35, 'whoosh'], [1.8, 'ping', 0], [2.2, 'ping', 3], [2.6, 'ping', 7]] },
+        { title: '드론 상공 측정', cap: '드론이 세 지역의 상공 20–30 m에서 총휘발성유기화합물(TVOC) 농도가 높은 지점을 찾아\n공기 시료를 채취하고, 같은 질량분석기로 분석했습니다.', dur: 5.8, inT: 'match', build: vcDrone, m: [0.92, -50, 226],
+          cam: zoomIn(push(640, 500, 1.0, 1.03), 650, 480, 1.9, 1.7), sfx: [[0, 'boom'], [1.05, 'ping', 0], [2.8, 'ping', 5], [3.5, 'ping', 7]] },
+        { title: '지역별 화학 조성', cap: '지상과 상공에서 같은 화학 조성이 확인되었고,\n인접한 세 지점은 서로 다른 조성으로 구분되었습니다.', dur: 5.4, inT: 'fade', build: vcProfile, m: [1, 0, 0],
+          cam: push(600, 450, 1.0, 1.015), sfx: [[-0.4, 'whoosh'], [1.75, 'ping', 0], [2.05, 'ping', 3], [2.35, 'ping', 7]] }
       ]
     },
     {
-      key: 'bc', name: '블랙카본', accent: P.ember, oa: true,
+      key: 'bc', name: '블랙카본', accent: P.amber, oa: true,
       journal: 'Nature Communications', year: '2025', cite: 'Nature Communications 16, 10187 (2025)',
+      ko: '핵이 여러 개인 블랙카본 입자가 빛을 더 많이 흡수한다는 것을 밝힌 연구',
       title: 'Locating the missing absorption enhancement due to multi-core black carbon aerosols',
-      sum: '블랙카본 입자 속 ‘여러 개의 핵’이 빛을 더 많이 흡수한다는 것을 밝힌 연구',
       authors: 'Xiyao Chen, Joseph Ching, Feng Wu, Hitoshi Matsui, Mark Z. Jacobson, Fan Zhang, Yuanyuan Wang, Zexuan Zhang, Dantong Liu, Shupeng Zhu, Yinon Rudich, Zongbo Shi, <em>Hanjin Yoo</em>, <em>Ki-Joon Jeon</em>, Weijun Li',
       doi: 'https://doi.org/10.1038/s41467-025-65079-2',
       scenes: [
-        { title: '모델의 가정', cap: '기후 모델은 블랙카본 입자 하나에\n핵이 하나 있다고 가정해 왔습니다.', dur: 5.0, inT: 'fade', build: bcModel,
-          cam: zoomOut(push(BC1.x, BC1.y, 1.0, 1.05), BC1.x, BC1.y, MATCH_R / BC1.R), sfx: [[-0.35, 'whoosh'], [1.85, 'ping', 0]] },
-        { title: '21%', cap: '산불 연기를 관측한 결과,\n블랙카본 입자의 21%에는 핵이 여러 개 있었습니다.', dur: 5.2, inT: 'match', build: bcShare,
-          cam: zoomIn(push(860, 450, 1.0, 1.04), bcFocus.x, bcFocus.y, MATCH_R / BC2.r, 1.5), sfx: [[0, 'boom'], [1.7, 'count', 1.8], [2.15, 'ping', 5]] },
-        { title: '1.81배', cap: '핵이 여러 개인 큰 입자는 핵 하나로 계산했을 때보다\n빛을 1.81배 흡수합니다.', dur: 5.6, inT: 'wipe', build: bcRatio,
-          cam: zoomOut(push(600, 420, 1.0, 1.04), BC3.rx, BC3.y, 280 / BC3.R), sfx: [[-0.5, 'whoosh'], [2.2, 'count', 1.2], [2.85, 'ping', 5]] },
-        { title: '+19%', cap: '이 효과를 전 지구 모델에 넣으면 에어로졸의 빛 흡수가 19% 늘어납니다.\n산불 영향 지역에서 특히 큽니다.', dur: 5.4, inT: 'match', build: bcGlobe,
-          cam: zoomIn(push(BC4.x, BC4.y, 1.0, 1.04), BC4.x, BC4.y, 280 / BC4.R, 1.6), sfx: [[0, 'boom'], [2.0, 'count', 1.4], [2.65, 'ping', 5]] }
+        { title: '기존 계산 방식', cap: '지금까지 기후 모델은 블랙카본 입자 하나에\n핵이 하나만 있는 것으로 계산해 왔습니다.', dur: 5.2, inT: 'fade', build: bcModel, m: [0.98, -108, 157],
+          cam: zoomOut(push(BC1.x, BC1.y, 1.0, 1.04), BC1.x, BC1.y, MATCH_R / BC1.R), sfx: [[-0.35, 'whoosh'], [1.85, 'ping', 0]] },
+        { title: '핵이 여러 개인 입자', cap: '산불 연기를 관측한 결과,\n블랙카본 입자의 21%에는 핵이 여러 개 있었습니다.', dur: 5.4, inT: 'match', build: bcShare, m: [1.25, -578, -24],
+          cam: zoomIn(push(860, 450, 1.0, 1.03), bcFocus.x, bcFocus.y, MATCH_R / BC2.r, 1.7), sfx: [[0, 'boom'], [1.6, 'count', 1.8], [2.1, 'ping', 5]] },
+        { title: '빛 흡수 1.81배', cap: '핵이 여러 개인 큰 입자는 핵이 하나인 것으로 계산했을 때보다\n빛을 1.81배 흡수합니다.', dur: 5.8, inT: 'fade', build: bcRatio, m: [1, -100, 150],
+          cam: zoomOut(push(600, 450, 1.0, 1.02), BC3.rx, BC3.y, 320 / BC3.R), sfx: [[-0.4, 'whoosh'], [2.1, 'count', 1.4], [2.6, 'ping', 5]] },
+        { title: '전 지구 영향', cap: '이 효과를 전 지구 모델에 반영하면 에어로졸의 빛 흡수가 19% 늘어납니다.\n산불의 영향을 받는 지역에서 증가 폭이 특히 큽니다.', dur: 5.6, inT: 'match', build: bcGlobe, m: [1.15, -355, 12],
+          cam: zoomIn(push(BC4.x, BC4.y, 1.0, 1.03), BC4.x, BC4.y, 320 / BC4.R, 1.7), sfx: [[0, 'boom'], [1.9, 'count', 1.5], [2.4, 'ping', 5]] }
       ]
     },
     {
-      key: 'amp', name: '미세플라스틱', accent: P.teal, oa: true,
+      key: 'amp', name: '미세플라스틱', accent: TEAL, oa: true,
       journal: 'Environment International', year: '2026', cite: 'Environment International 212, 110288 (2026)',
+      ko: '도시 대기 중 흡입성 미세플라스틱을 단일 입자 단위로 분석한 연구',
       title: 'Inhalable airborne microplastics in urban air: single-particle evidence of diurnal variability and physicochemical characteristics',
-      sum: '도시 대기 중 흡입성 미세플라스틱을 단일 입자 단위로 분석한 연구',
       authors: '<em>Hanjin Yoo</em>, Haeju Lee, <em>Jonghyeon Park</em>, <em>Yen Thi-Hoang Le</em>, <em>Cheonwoong Kang</em>, Young-Chul Song, Chul-Un Ro, Liang Xu, Weijun Li, <em>Ki-Joon Jeon</em>',
       doi: 'https://doi.org/10.1016/j.envint.2026.110288',
       scenes: [
-        { title: '도시 대기 중 미세플라스틱', cap: '도시 대기 중 미세먼지(PM10)에는 미세플라스틱도 포함되어 있습니다.\n그 농도와 특성을 조사했습니다.', dur: 5.0, inT: 'fade', build: amAir,
-          cam: zoomOut(push(600, 420, 1.0, 1.05), AM1.x, AM1.y, MATCH_R / AM1.s), sfx: [[-0.35, 'whoosh'], [0.85, 'ping', 0], [2.45, 'ping', 5]] },
-        { title: '단일 입자 분석', cap: '형광 현미경, 라만 분광, 전자현미경을 결합해\n입자를 하나씩 분석했습니다.', dur: 5.6, inT: 'match', build: amLens,
-          cam: zoomIn(push(AM2.x, AM2.y, 1.0, 1.04), AM2.x, AM2.y, MATCH_R / AM2.s, 1.3), sfx: [[0, 'boom'], [0.95, 'ping', 0], [2.1, 'ping', 3], [3.25, 'ping', 7]] },
-        { title: '야간 농도 증가', cap: '공기 1㎥에 평균 약 1,300개.\n야간 농도는 주간보다 약 60% 높았습니다.', dur: 5.6, inT: 'wipe', build: amNight,
-          cam: push(700, 560, 1.0, 1.04), sfx: [[-0.5, 'whoosh'], [0.7, 'count', 1.2], [2.9, 'count', 1.0]] },
-        { title: '입자 크기 분포', cap: '95%가 10㎛보다 작고, 약 40%는 2.5㎛보다 작았습니다.\n대기 중 농도는 주로 기상 조건이 좌우했습니다.', dur: 5.4, inT: 'wipe', build: amSize,
-          cam: push(560, 560, 1.0, 1.04), sfx: [[-0.5, 'whoosh'], [2.2, 'count', 0.9], [2.9, 'count', 0.9]] }
+        { title: '도시 대기 중 미세플라스틱', cap: '도시 대기 중 미세먼지(PM10)에는 미세플라스틱도 포함되어 있습니다.\n그 농도와 특성을 조사했습니다.', dur: 5.2, inT: 'fade', build: amAir, m: [1.05, -263, 116],
+          cam: zoomOut(push(600, 450, 1.0, 1.04), AM1.x, AM1.y, MATCH_R / AM1.s), sfx: [[-0.35, 'whoosh'], [1.3, 'ping', 0], [2.0, 'ping', 5]] },
+        { title: '단일 입자 분석', cap: '형광 현미경, 라만 분광, 전자현미경을 함께 써서\n입자를 하나씩 분석했습니다.', dur: 6.0, inT: 'match', build: amLens, m: [1, -230, 172],
+          cam: zoomIn(push(AM2.x, AM2.y, 1.0, 1.02), AM2.x, AM2.y, MATCH_R / AM2.s, 1.5), sfx: [[0, 'boom'], [0.7, 'ping', 0], [1.95, 'ping', 3], [3.3, 'ping', 7]] },
+        { title: '야간 농도 증가', cap: '공기 1㎥에서 평균 약 1,300개가 확인되었고,\n야간 농도는 주간보다 약 60% 높았습니다.', dur: 5.8, inT: 'fade', build: amNight, m: [1, -100, 262],
+          cam: push(700, 560, 1.0, 1.03), sfx: [[-0.4, 'whoosh'], [0.5, 'count', 1.2], [2.6, 'count', 1.2]] },
+        { title: '입자 크기 분포', cap: '입자의 95%는 10㎛보다 작았고, 약 40%는 2.5㎛보다 작았습니다.\n대기 중 농도는 주로 기상 조건에 따라 달라졌습니다.', dur: 5.6, inT: 'fade', build: amSize, m: [0.86, -16, 353],
+          cam: push(600, 560, 1.0, 1.015), sfx: [[-0.4, 'whoosh'], [1.8, 'count', 1.1], [2.6, 'count', 1.1]] }
       ]
     }
   ];
-  var XT = { fade: 0.5, match: 0.15, wipe: 0.55 };
+  var XT = { fade: 0.55, match: 0.22 };
   var PARA = [['back', 0.55, 0.5], ['mid', 1, 1], ['front', 1.3, 1.8]]; /* 층, 확대 비율, 흐름 비율 */
 
   var AUD = window.FEETAudio || null;
@@ -1350,7 +1105,7 @@
     this.raf = 0; this.last = 0; this.intro = 1;
     this.nid = 0;
 
-    root.className += ' pm-on' + (reduced ? ' pm-still' : '');
+    root.className += ' pm-on' + (reduced ? ' pm-still' : '') + (MOB ? ' pm-tall' : '');
     var fb = root.querySelector('.pm-fallback');
     if (fb) fb.hidden = true;
 
@@ -1363,27 +1118,14 @@
     screen.setAttribute('aria-roledescription', '모션 그래픽');
 
     /* SVG */
-    var svg = el('svg', { viewBox: '0 0 ' + W + ' ' + H, 'aria-hidden': 'true', focusable: 'false', preserveAspectRatio: 'xMidYMid meet' });
+    var svg = el('svg', { viewBox: '0 0 ' + SW + ' ' + SH, 'aria-hidden': 'true', focusable: 'false', preserveAspectRatio: 'xMidYMid meet' });
     screen.appendChild(svg);
-    var defs = this.defs = el('defs', {}, svg);
-    var rg = el('radialGradient', { id: 'pmbg', cx: '50%', cy: '42%', r: '75%' }, defs);
-    el('stop', { offset: '0', 'stop-color': '#13304B' }, rg);
-    el('stop', { offset: '0.6', 'stop-color': P.bg2 }, rg);
-    el('stop', { offset: '1', 'stop-color': P.bg }, rg);
-    var vg = el('radialGradient', { id: 'pmvig', cx: '50%', cy: '50%', r: '72%' }, defs);
-    el('stop', { offset: '0.7', 'stop-color': '#050B12', 'stop-opacity': 0 }, vg);
-    el('stop', { offset: '1', 'stop-color': '#050B12', 'stop-opacity': 0.5 }, vg);
-    var hz = el('radialGradient', { id: 'pmhaze' }, defs);
-    el('stop', { offset: '0', 'stop-color': P.ember, 'stop-opacity': 0.6 }, hz);
-    el('stop', { offset: '0.55', 'stop-color': P.ember, 'stop-opacity': 0.22 }, hz);
-    el('stop', { offset: '1', 'stop-color': P.ember, 'stop-opacity': 0 }, hz);
-    var fl = el('filter', { id: 'pmglow', x: '-60%', y: '-60%', width: '220%', height: '220%' }, defs);
-    el('feGaussianBlur', { stdDeviation: 26 }, fl);
-    var wl = el('filter', { id: 'pmglow2', x: '-200%', y: '-10%', width: '500%', height: '120%' }, defs);
-    el('feGaussianBlur', { stdDeviation: 7 }, wl);
-    el('rect', { width: W, height: H, fill: 'url(#pmbg)' }, svg);
+    D = S.defs(svg);
+    moreDefs();
+    var defs = this.defs = D.node;
+    rect(svg, 0, 0, SW, SH, D.bg);
 
-    var ctx = { defs: defs, glowId: 'pmglow', id: function (p) { self.nid++; return 'pm' + p + self.nid; } };
+    var ctx = { defs: defs, id: function (p) { self.nid++; return 'pm' + p + self.nid; } };
     var stageG = this.stageG = el('g', {}, svg);
 
     /* 장면 짓기 */
@@ -1392,32 +1134,20 @@
       pp.g = pg; pp.built = [];
       for (var j = 0; j < pp.scenes.length; j++) {
         var sd = pp.scenes[j];
-        var cid = ctx.id('w');
-        var cp = el('clipPath', { id: cid }, defs);
-        var cr = el('rect', { x: 0, y: -10, width: W, height: H + 20 }, cp);
         var sg = el('g', {}, pg);
-        el('rect', { x: -10, y: -10, width: W + 20, height: H + 20, fill: 'url(#pmbg)' }, sg);
+        rect(sg, -10, -10, SW + 20, SH + 20, D.bg);
         var layers = {};
-        for (var q = 0; q < PARA.length; q++) layers[PARA[q][0]] = el('g', { 'class': 'pm-cam' }, sg);
+        for (var q = 0; q < PARA.length; q++) layers[PARA[q][0]] = grp(sg);
         var hud = el('g', {}, sg);
-        pp.built.push({ g: sg, layers: layers, hud: hud, clipId: cid, clipR: cr, def: sd, upd: sd.build(layers, hud, ctx) });
+        pp.built.push({ g: sg, layers: layers, hud: hud, def: sd, upd: sd.build(layers, hud, ctx) });
       }
     }
 
-    /* 덮개: 와이프 선, 모서리 표시, 비네트 */
-    var over = el('g', {}, svg);
-    el('rect', { width: W, height: H, fill: 'url(#pmvig)' }, over);
-    this.wipeG = el('g', {}, over);
-    this.wipeGlow = el('rect', { x: -6, y: 0, width: 12, height: H, filter: 'url(#pmglow2)' }, this.wipeG);
-    this.wipeLine = el('rect', { x: -1.5, y: 0, width: 3, height: H }, this.wipeG);
-    var cm = el('g', { fill: 'none', stroke: '#3C5E80', 'stroke-width': 2 }, over);
-    el('path', { d: 'M28 64V28H64M1136 28H1172V64M1172 836V872H1136M64 872H28V836' }, cm);
-
     /* 정보 패널 */
     info.innerHTML =
-      '<div class="pm-meta"><span class="pm-chip pm-jr"></span><span class="pm-chip pm-yr"></span><span class="pm-chip pm-oa">Open access</span></div>' +
-      '<h3 class="pm-ti" lang="en"></h3>' +
-      '<p class="pm-sum"></p>' +
+      '<div class="pm-meta"><span class="pm-chip pm-jr"></span><span class="pm-chip pm-yr"></span><span class="pm-chip pm-oa">원문 무료 공개</span></div>' +
+      '<h3 class="pm-ko"></h3>' +
+      '<p class="pm-ti" lang="en"></p>' +
       '<div class="pm-aublock"><p class="pm-au" lang="en"></p><p class="pm-aunote"></p></div>' +
       '<div class="pm-now"><p class="pm-scene"><b></b><span></span></p><p class="pm-cap" aria-live="polite"></p></div>' +
       '<div class="pm-ctrl"><button type="button" class="pm-btn pm-play"></button><ol class="pm-chips" aria-label="장면 목록"></ol>' +
@@ -1529,7 +1259,7 @@
     this.q('.pm-yr').textContent = pp.year;
     this.q('.pm-oa').hidden = !pp.oa;
     this.q('.pm-ti').textContent = pp.title;
-    this.q('.pm-sum').textContent = pp.sum;
+    this.q('.pm-ko').textContent = pp.ko;
     this.q('.pm-au').innerHTML = pp.authors;
     var aun = this.q('.pm-aunote'), note = this.q('.pm-note');
     aun.textContent = pp.auNote || ''; aun.hidden = !pp.auNote;
@@ -1616,7 +1346,6 @@
 
   Player.prototype.render = function () {
     var pp = PAPERS[this.pi], sc = pp.scenes, n = sc.length, tot = pp.total, t = this.t, i, q;
-    var wipeX = -1, wipeA = 0;
     O(this.stageG, eio(this.intro));
     for (i = 0; i < n; i++) {
       var b = pp.built[i], d = sc[i].dur;
@@ -1625,41 +1354,27 @@
       if (l < -xin) l += tot; else if (l > d + xout) l -= tot;
       if (l < -xin || l > d + xout) { vis(b.g, false); continue; }
       /* 들어오기 */
-      var o = 1, clip = false;
+      var o = 1;
       if (sc[i].inT === 'fade') o *= eio(seg(l, -xin, xin));
-      else if (sc[i].inT === 'match') o *= seg(l, -xin, xin);
-      else if (sc[i].inT === 'wipe' && l < xin) {
-        var wp = eio(seg(l, -xin, xin));
-        clip = true;
-        A(b.clipR, 'width', W * wp);
-        wipeX = W * wp; wipeA = Math.sin(Math.PI * wp);
-      }
+      else o *= seg(l, -xin, xin);
       /* 나가기 */
       if (nxt === 'fade') o *= 1 - eio(seg(l, d - xout, d + xout));
-      else if (nxt === 'match') o *= 1 - seg(l, d - xout, d + xout);
-      else if (nxt === 'wipe' && l > d + xout) o = 0;
+      else o *= 1 - seg(l, d - xout, d + xout);
       if (o <= 0.001) { vis(b.g, false); continue; }
       vis(b.g, true);
       O(b.g, o);
-      if (clip) b.g.setAttribute('clip-path', 'url(#' + b.clipId + ')');
-      else b.g.removeAttribute('clip-path');
       /* 카메라 + 패럴랙스 */
       var cam = sc[i].cam(l, d);
       var drift = -14 * seg(l, -xin, d + xout);
       cam.dx = drift;
+      var m0 = MOB ? sc[i].m : MZ, z = cam.z || 0;
+      cam.m = [lerp(m0[0], MZ[0], z), lerp(m0[1], MZ[1], z), lerp(m0[2], MZ[2], z)];
       for (q = 0; q < PARA.length; q++) {
         var lay = b.layers[PARA[q][0]], k = PARA[q][1];
         var s = 1 + (cam.s - 1) * k;
-        lay.setAttribute('transform', 'translate(' + f2(cam.sx + drift * PARA[q][2]) + ' ' + f2(cam.sy) + ') scale(' + s.toFixed(4) + ') translate(' + f2(-cam.fx) + ' ' + f2(-cam.fy) + ')');
-        lay.style.setProperty('--zs', s.toFixed(4));
+        lay.setAttribute('transform', 'translate(' + f2(cam.m[1] + cam.m[0] * cam.sx + drift * PARA[q][2]) + ' ' + f2(cam.m[2] + cam.m[0] * cam.sy) + ') scale(' + (s * cam.m[0]).toFixed(4) + ') translate(' + f2(-cam.fx) + ' ' + f2(-cam.fy) + ')');
       }
       b.upd(l, cam, d);
-    }
-    vis(this.wipeG, wipeX >= 0);
-    if (wipeX >= 0) {
-      T(this.wipeG, 'translate(' + f2(wipeX) + ',0)');
-      O(this.wipeG, wipeA);
-      A(this.wipeLine, 'fill', pp.accent); A(this.wipeGlow, 'fill', pp.accent);
     }
     var cur = 0;
     for (i = 0; i < n; i++) if (t >= pp.starts[i]) cur = i;
@@ -1685,7 +1400,7 @@
       var cap = self.q('.pm-cap'), parts = sd.cap.split('\n');
       cap.innerHTML = '';
       for (var j = 0; j < parts.length; j++) {
-        if (j) cap.appendChild(document.createElement('br'));
+        if (j) { cap.appendChild(document.createTextNode(' ')); cap.appendChild(document.createElement('br')); }
         cap.appendChild(document.createTextNode(parts[j]));
       }
       self.nowEl.className = 'pm-now';
